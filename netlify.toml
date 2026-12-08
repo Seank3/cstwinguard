@@ -1,0 +1,41 @@
+# Netlify deployment configuration for CST - Connected Systems Technology
+# When hosted directly on Netlify (static hosting), the React SPA automatically
+# enables its built-in browser simulation engine (real SHA-256 WORM chain,
+# 4-Eyes FIDO2 validation, EN54 interlock, Sovereign Copilot & injection firewall).
+#
+# To connect Netlify to a live FastAPI backend on AWS EC2 instead, uncomment the
+# /api/* proxy redirect below and set your backend domain (e.g. https://cst.ddns.net).
+
+[build]
+  command = "cd frontend && npm ci --no-audit --no-fund && npm run build"
+  publish = "backend/static_web"
+
+[build.environment]
+  NODE_VERSION = "20"
+
+# Security headers for static assets & SPA
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Content-Type-Options = "nosniff"
+    X-Frame-Options = "SAMEORIGIN"
+    Referrer-Policy = "strict-origin-when-cross-origin"
+    Permissions-Policy = "camera=(), microphone=(), geolocation=()"
+
+[[headers]]
+  for = "/assets/*"
+  [headers.values]
+    Cache-Control = "public, max-age=31536000, immutable"
+
+# Optional: Proxy API requests to a dedicated FastAPI server (e.g. AWS EC2)
+# [[redirects]]
+#   from = "/api/*"
+#   to = "https://cst.ddns.net/api/:splat"
+#   status = 200
+#   force = true
+
+# SPA client-side routing fallback
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200

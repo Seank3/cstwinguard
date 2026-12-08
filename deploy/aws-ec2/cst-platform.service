@@ -1,0 +1,56 @@
+[Unit]
+Description=CST - Connected Systems Technology Platform (FastAPI + WebSocket + SPA)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cst
+Group=cst
+WorkingDirectory=/opt/cst-platform/backend
+
+# Persistent SQLite WAL database directory managed by systemd (/var/lib/cst-platform)
+StateDirectory=cst-platform
+StateDirectoryMode=0750
+
+Environment="PYTHONUNBUFFERED=1"
+Environment="CST_DB_PATH=/var/lib/cst-platform/cst_demo.db"
+Environment="CST_ALLOWED_ORIGINS=https://cst.ddns.net"
+
+# IMPORTANT: Keep --workers 1 so SQLite WAL, the in-memory WebSocket TelemetryHub,
+# and the background simulator task stay consistent inside a single process.
+# Bind strictly to 127.0.0.1 — Nginx handles public HTTPS, Basic Auth & rate limiting.
+ExecStart=/opt/cst-platform/backend/.venv/bin/uvicorn main:app \
+    --host 127.0.0.1 \
+    --port 8000 \
+    --workers 1 \
+    --proxy-headers \
+    --forwarded-allow-ips=127.0.0.1 \
+    --log-level info
+
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+
+# Linux service hardening (code stays read-only; only /var/lib/cst-platform is writable)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/cst-platform
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+# Resource safety bounds (comfortable for t3.micro / t3.small)
+LimitNOFILE=65535
+MemoryMax=768M
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=cst-platform
+
+[Install]
+WantedBy=multi-user.target

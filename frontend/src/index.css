@@ -1,0 +1,108 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --cst-base: #0B1220;
+  --cst-panel: #111C2E;
+  --cst-elev: #162339;
+  --cst-border: #1E2E47;
+  --cst-border-hi: #2B4266;
+  --cst-ink: #F1F5F9;
+  --cst-muted: #94A3B8;
+  --cst-dim: #64748B;
+}
+
+.daylight {
+  --cst-base: #F1F5F9;
+  --cst-panel: #FFFFFF;
+  --cst-elev: #F8FAFC;
+  --cst-border: #CBD5E1;
+  --cst-border-hi: #94A3B8;
+  --cst-ink: #0F172A;
+  --cst-muted: #475569;
+  --cst-dim: #64748B;
+}
+
+.daylight .text-amber-300 {
+  color: #B45309 !important;
+}
+.daylight .text-cst-tealSoft {
+  color: #0F766E !important;
+}
+.daylight .text-emerald-400 {
+  color: #047857 !important;
+}
+.daylight .text-red-400 {
+  color: #B91C1C !important;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html, body, #root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background: var(--cst-base);
+  color: var(--cst-ink);
+  font-family: 'Inter', system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Crisp custom scrollbars for control-room density */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.24);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(14, 165, 164, 0.5);
+}
+
+@keyframes subtlePulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(1.25); }
+}
+
+.pulse-dot {
+  animation: subtlePulse 1.9s ease-in-out infinite;
+}
+
+.cst-card {
+  background: var(--cst-panel);
+  border: 1px solid var(--cst-border);
+  border-radius: 10px;
+}
+
+.cst-elev {
+  background: var(--cst-elev);
+  border: 1px solid var(--cst-border);
+  border-radius: 8px;
+}
+
+.daylight .text-slate-100,
+.daylight .text-slate-200,
+.daylight .text-white {
+  color: #0F172A;
+}
+
+.daylight .keep-white {
+  color: #FFFFFF !important;
+}
+
+@media print {
+  .no-print { display: none !important; }
+  body { background: #ffffff !important; color: #0f172a !important; }
+}

@@ -1,0 +1,31 @@
+# Dependencies & virtual environments
+node_modules/
+frontend/node_modules/
+.venv/
+backend/.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Runtime SQLite databases (re-seeded cleanly on first launch)
+backend/*.db
+backend/*.db-wal
+backend/*.db-shm
+*.sqlite3
+
+# Note: backend/static_web/ is generated during build; gitignored or rebuilt on deploy.
+# Keep source clean so Netlify & CI build fresh from frontend/src/.
+frontend/dist/
+.vite/
+
+# Local env / secrets / certs / OS noise
+.env
+.env.*
+*.pem
+*.key
+.htpasswd*
+.DS_Store
+Thumbs.db
+*.log
+*.tar.gz
