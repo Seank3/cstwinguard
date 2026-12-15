@@ -3,9 +3,30 @@
 > **Provisional Working Title · Clean-Room Prototype · Simulated Telemetry**  
 > CST is an independent, original software concept. All sensor readings, camera feeds, and incident records in this prototype are **simulated**. CST is **not** currently integrated with Advancis WinGuard and assumes zero access to private APIs or proprietary SDKs; the conceptual AOP coexistence card explicitly observes Clause 4.7 non-substitution terms.
 
+## CST Platform Enterprise V2.0 (branch `v2-enterprise`)
+
+The prototype above was upgraded **in place** (same codebase, views, branding and APIs where practical) into a production-shaped platform. The original release is preserved as git tag **`v1.0-prototype`**. Start with **[ENTERPRISE_V2_CHANGES.md](ENTERPRISE_V2_CHANGES.md)** for the full change list, security model and honest limitations.
+
+**What is real in V2.0:** per-user accounts (Argon2id), server-side sessions with revocation, login throttling/lockout, TOTP MFA, WebAuthn/FIDO2 (registration, passwordless login, step-up), server-side RBAC on every endpoint, PostgreSQL with versioned migrations (SQLite retained for dev/demo), genuine four-eyes approvals (second authenticated user + step-up, self-approval rejected, exactly-once execution), append-only audit triggers + HMAC-signed checkpoints, authenticated WebSocket (short-lived ticket + heartbeat + origin check), fail-closed CORS/config, in-app rate limiting/security headers, and a pytest suite (`backend/tests/`, 24 tests).
+
+**What remains simulated (labelled as such in the UI and APIs):** all telemetry/incident/asset data, the Copilot (rule-based), predictive curves, workflow dry-runs, CMMS ticket numbers, camera tiles — and the physical actuation itself (`EXECUTED_SIMULATED`). The Advancis AOP connector remains **CONCEPTUAL / NOT INTEGRATED** and hard-blocked. Static (Netlify) mode remains a browser-only demo: unauthenticated, with simulated four-eyes, and is clearly bannered as such.
+
+**Run (live backend, demo accounts):**
+```bash
+cd backend && python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
+cd ../frontend && npm ci && npm run build          # bundles into backend/static_web
+cd ../backend && CST_DEMO_MODE=true CST_SEED_PASSWORD='ChangeMe-Demo-2026!' \
+  CST_AUDIT_HMAC_KEY="$(openssl rand -hex 32)" \
+  .venv/bin/uvicorn main:app --host 0.0.0.0 --port 8000   # → http://localhost:8000
+# Demo logins (demo mode only): k.weber (operator) · s.hartmann (supervisor) ·
+# e.vogel (CISO) · m.lindner (facilities) · exec.viewer — password = CST_SEED_PASSWORD.
+# Production: CST_ENV=production + CST_DATABASE_URL=postgresql://… (see backend/.env.example);
+# local PostgreSQL stack: deploy/docker/docker-compose.yml. Tests: backend/.venv/bin/python -m pytest backend/tests -q
+```
+
 ## Architecture (Dual-Mode Ready)
 - **Standalone Static Mode (Netlify):** Configured via `netlify.toml`. When hosted without a Python backend, the React SPA automatically activates its built-in browser simulation engine (`frontend/src/staticBackend.ts` with pure-JS SHA-256 WORM hash-chaining, `localStorage` state persistence, prompt-injection firewall, 4-Eyes SoD validation, EN54 interlock, and client-side XML/CSV/JSON exports).
-- **Full-Stack Live Mode (AWS EC2 / Local):** Python 3 + **FastAPI** (OpenAPI 3.1 at `/api/docs`) + WebSocket `/ws/telemetry` + **SQLite** (WAL mode) with a server-side SHA-256 hash-chained `audit_log_worm` table.
+- **Full-Stack Live Mode (AWS EC2 / Local):** Python 3 + **FastAPI** (OpenAPI 3.1 at `/api/docs`, authenticated in V2) + authenticated WebSocket `/ws/telemetry` + **PostgreSQL** in production (SQLite WAL for local dev) with a server-side SHA-256 hash-chained `audit_log_worm` table, append-only DB triggers and HMAC-signed checkpoints. See the Enterprise V2.0 section above.
 - **Frontend (`/frontend`):** **React 18 + TypeScript + Vite 6 + Tailwind CSS + Three.js (WebGL2) + Recharts + Lucide** implementing all **12 primary enterprise interfaces** in the *Calm Operational Precision* dark operational design system (`#0B1220` / `#111C2E` / `#0EA5A4`) plus a Daylight tablet mode toggle.
 
 ## All 12 Primary Interfaces Included

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # CST - Connected Systems Technology · AWS EC2 Installer (Ubuntu 24.04 LTS)
-# Stack: Python venv + FastAPI/Uvicorn (systemd) + Nginx + Basic Auth + Certbot
+# Stack: Python venv + FastAPI/Uvicorn (systemd) + PostgreSQL + Nginx + Certbot (V2: app-level auth replaces Nginx Basic Auth)
 # Domain: cst.ddns.net (override via CST_DOMAIN=...)
 #
 # Usage:
@@ -11,8 +11,9 @@
 #
 # Optional non-interactive environment variables:
 #   CST_DOMAIN="cst.ddns.net"
-#   CST_AUTH_USER="admin"
-#   CST_AUTH_PASS="StrongPasswordHere"
+#   CST_BOOTSTRAP_ADMIN_USERNAME="ciso.admin"
+#   CST_BOOTSTRAP_ADMIN_PASSWORD="InitialAdminPasswordMin12Chars"
+#   CST_DB_PASSWORD="generated-if-unset"
 #   LETSENCRYPT_EMAIL="you@example.com"
 # ==============================================================================
 set -euo pipefail
@@ -21,7 +22,7 @@ DOMAIN="${CST_DOMAIN:-cst.ddns.net}"
 APP_DIR="/opt/cst-platform"
 STATE_DIR="/var/lib/cst-platform"
 BACKUP_DIR="/var/backups/cst-platform"
-HTPASSWD_FILE="/etc/nginx/.htpasswd-cst"
+ENV_FILE="/etc/cst-platform.env"
 REBUILD_FRONTEND=false
 SKIP_CERTBOT=false
 
@@ -67,7 +68,8 @@ apt-get update -qq
 apt-get install -y -qq \
   python3 python3-venv python3-pip \
   nginx certbot python3-certbot-nginx \
-  apache2-utils sqlite3 rsync curl dnsutils \
+  postgresql postgresql-client openssl \
+  rsync curl dnsutils \
   ufw fail2ban
 
 # 2. Dedicated unprivileged service user
@@ -118,43 +120,66 @@ chown -R cst:cst "${STATE_DIR}"
 chmod 0750 "${STATE_DIR}"
 chmod 0750 "${BACKUP_DIR}"
 
-# 6. HTTP Basic Auth credentials for Nginx
-echo "[6/9] Configuring HTTP Basic Auth (${HTPASSWD_FILE})..."
-if [[ ! -f "${HTPASSWD_FILE}" ]]; then
-  AUTH_USER="${CST_AUTH_USER:-}"
-  AUTH_PASS="${CST_AUTH_PASS:-}"
+# 6. PostgreSQL database + production environment file (secrets, V2)
+echo "[6/9] Configuring PostgreSQL and ${ENV_FILE}..."
+systemctl enable --now postgresql || systemctl start postgresql
 
-  if [[ -z "${AUTH_USER}" ]]; then
-    read -rp "Enter initial demo login username [cst-admin]: " AUTH_USER
-    AUTH_USER="${AUTH_USER:-cst-admin}"
-  fi
-
-  if [[ -z "${AUTH_PASS}" ]]; then
-    while true; do
-      read -rsp "Enter strong password for '${AUTH_USER}' (min 10 chars): " AUTH_PASS
-      echo
-      if [[ "${#AUTH_PASS}" -lt 10 ]]; then
-        echo "  Please use at least 10 characters."
-        continue
-      fi
-      read -rsp "Confirm password: " AUTH_PASS_CONFIRM
-      echo
-      if [[ "${AUTH_PASS}" != "${AUTH_PASS_CONFIRM}" ]]; then
-        echo "  Passwords did not match. Try again."
-        continue
-      fi
-      break
-    done
-  fi
-
-  htpasswd -bcB "${HTPASSWD_FILE}" "${AUTH_USER}" "${AUTH_PASS}"
-  unset AUTH_PASS AUTH_PASS_CONFIRM
-  chown root:www-data "${HTPASSWD_FILE}"
-  chmod 0640 "${HTPASSWD_FILE}"
-  echo "  Created Basic Auth user '${AUTH_USER}' (bcrypt hashed)."
-else
-  echo "  Keeping existing ${HTPASSWD_FILE} (add more users anytime with: sudo htpasswd -B ${HTPASSWD_FILE} <username>)."
+DB_NAME="cst_platform"
+DB_USER="cst_app"
+DB_PASS="${CST_DB_PASSWORD:-$(openssl rand -hex 24)}"
+if [[ ! "${DB_PASS}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+  echo "[ERROR] CST_DB_PASSWORD contains unsupported characters (use letters/digits/. _ - or leave unset to auto-generate)." >&2
+  exit 1
 fi
+
+if ! sudo -u postgres psql -tAc "SELECT 1 FROM pg_roles WHERE rolname='${DB_USER}'" | grep -q 1; then
+  sudo -u postgres psql -c "CREATE USER ${DB_USER} WITH PASSWORD '${DB_PASS}';"
+fi
+sudo -u postgres psql -c "ALTER USER ${DB_USER} WITH PASSWORD '${DB_PASS}';"
+if ! sudo -u postgres psql -tAc "SELECT 1 FROM pg_database WHERE datname='${DB_NAME}'" | grep -q 1; then
+  sudo -u postgres createdb -O "${DB_USER}" "${DB_NAME}"
+fi
+
+if [[ ! -f "${ENV_FILE}" ]]; then
+  AUDIT_KEY="$(openssl rand -hex 32)"
+  TOTP_KEY="$("${APP_DIR}/backend/.venv/bin/python" -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")"
+
+  BOOT_USER="${CST_BOOTSTRAP_ADMIN_USERNAME:-}"
+  BOOT_PASS="${CST_BOOTSTRAP_ADMIN_PASSWORD:-}"
+  BOOT_DISPLAY="${CST_BOOTSTRAP_ADMIN_DISPLAY_NAME:-CST Security Administrator}"
+  if [[ -z "${BOOT_USER}" ]]; then
+    read -rp "Enter initial CISO admin username [ciso.admin]: " BOOT_USER
+    BOOT_USER="${BOOT_USER:-ciso.admin}"
+  fi
+  while [[ -z "${BOOT_PASS}" || "${#BOOT_PASS}" -lt 12 || "${BOOT_PASS}" =~ [[:space:]] ]]; do
+    read -rsp "Enter initial admin password (min 12 chars, no spaces; user can change it after first login): " BOOT_PASS
+    echo
+  done
+  unset CST_BOOTSTRAP_ADMIN_PASSWORD
+
+  cat > "${ENV_FILE}" <<EOF
+CST_ENV=production
+CST_DEMO_MODE=false
+CST_DATABASE_URL=postgresql://${DB_USER}:${DB_PASS}@127.0.0.1:5432/${DB_NAME}
+CST_ALLOWED_ORIGINS=https://${DOMAIN}
+CST_WEBAUTHN_RP_ID=${DOMAIN}
+CST_WEBAUTHN_RP_NAME=CST Platform
+CST_WEBAUTHN_ORIGINS=https://${DOMAIN}
+CST_SESSION_COOKIE_SECURE=true
+CST_AUDIT_HMAC_KEY=${AUDIT_KEY}
+CST_AUDIT_KEY_ID=ec2-prod-1
+CST_TOTP_ENCRYPTION_KEY=${TOTP_KEY}
+CST_BOOTSTRAP_ADMIN_USERNAME=${BOOT_USER}
+CST_BOOTSTRAP_ADMIN_PASSWORD=${BOOT_PASS}
+CST_BOOTSTRAP_ADMIN_DISPLAY_NAME=${BOOT_DISPLAY}
+EOF
+  chmod 0600 "${ENV_FILE}"
+  chown root:root "${ENV_FILE}"
+  echo "  Wrote ${ENV_FILE} (0600). After first successful login, REMOVE the CST_BOOTSTRAP_ADMIN_PASSWORD line."
+else
+  echo "  Keeping existing ${ENV_FILE}."
+fi
+unset DB_PASS BOOT_PASS || true
 
 # 7. Install and start systemd service
 echo "[7/9] Enabling cst-platform.service (systemd)..."
@@ -179,7 +204,7 @@ for i in $(seq 1 15); do
 done
 
 # 8. Configure Nginx + UFW + Fail2Ban + daily SQLite backup
-echo "[8/9] Configuring Nginx, UFW firewall, Fail2Ban, and daily SQLite backups..."
+echo "[8/9] Configuring Nginx, UFW firewall, Fail2Ban, and daily PostgreSQL backups..."
 install -m 0644 "${APP_DIR}/deploy/aws-ec2/nginx-ratelimit.conf" /etc/nginx/conf.d/cst-ratelimit.conf
 sed "s|cst\.ddns\.net|${DOMAIN}|g" \
   "${APP_DIR}/deploy/aws-ec2/nginx-cst.conf" > "/etc/nginx/sites-available/${DOMAIN}"
@@ -200,29 +225,24 @@ ufw allow OpenSSH >/dev/null
 ufw allow 'Nginx Full' >/dev/null
 ufw --force enable >/dev/null
 
-# Fail2Ban: brute-force protection for SSH & Nginx Basic Auth
+# Fail2Ban: SSH brute-force protection. (App login attempts are throttled
+# and account-locked in auth.py and recorded in the audit vault/journal;
+# Nginx Basic Auth no longer exists in V2, so no nginx-http-auth jail.)
 cat >/etc/fail2ban/jail.d/cst-platform.local <<'EOF'
 [sshd]
 enabled = true
 maxretry = 5
 bantime = 1h
-
-[nginx-http-auth]
-enabled = true
-port = http,https
-logpath = /var/log/nginx/cst-platform.error.log
-maxretry = 6
-findtime = 10m
-bantime = 1h
 EOF
 systemctl enable --now fail2ban
 systemctl restart fail2ban
 
-# Daily WAL-safe SQLite backup cron (02:30 UTC, keeps 14 days)
+# Daily PostgreSQL backup cron (02:30 UTC, keeps 14 days + checksums)
+install -m 0755 "${APP_DIR}/deploy/aws-ec2/backup_postgres.sh" /usr/local/bin/cst-backup-postgres.sh
 cat >/etc/cron.d/cst-platform-backup <<EOF
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
-30 2 * * * root sqlite3 ${STATE_DIR}/cst_demo.db ".backup '${BACKUP_DIR}/cst_demo_\$(date +\%F).db'" && gzip -f "${BACKUP_DIR}/cst_demo_\$(date +\%F).db" && find ${BACKUP_DIR} -name '*.db.gz' -mtime +14 -delete
+30 2 * * * root /usr/local/bin/cst-backup-postgres.sh >>/var/log/cst-backup.log 2>&1
 EOF
 chmod 0644 /etc/cron.d/cst-platform-backup
 
@@ -280,7 +300,7 @@ echo " Installation Complete!"
 echo "   URL          : https://${DOMAIN}  (or http://${DOMAIN} until Certbot runs)"
 echo "   OpenAPI Docs : https://${DOMAIN}/api/docs"
 echo "   Health Probe : http://127.0.0.1:8000/healthz"
-echo "   Database     : ${STATE_DIR}/cst_demo.db"
+echo "   Database     : PostgreSQL ${DB_NAME} (local, user ${DB_USER}) via ${ENV_FILE}"
 echo "   Service Logs : sudo journalctl -u cst-platform -f"
-echo "   Add User     : sudo htpasswd -B ${HTPASSWD_FILE} <username>"
+echo "   Add Users    : sign in as the bootstrap CISO admin, then use Users & RBAC (IAM) in the UI"
 echo "=================================================================="

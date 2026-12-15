@@ -28,12 +28,22 @@ STATE_DIR="/var/lib/cst-platform"
 BACKUP_DIR="/var/backups/cst-platform"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 
-# 1. Crash-consistent SQLite backup before updating
-if [[ -f "${STATE_DIR}/cst_demo.db" ]]; then
-  mkdir -p "${BACKUP_DIR}"
-  echo "[1/5] Backing up database to ${BACKUP_DIR}/cst_demo_pre_${STAMP}.db.gz..."
+# 1. Pre-update database backup (PostgreSQL in V2; legacy SQLite fallback)
+mkdir -p "${BACKUP_DIR}"
+if [[ -f /etc/cst-platform.env ]] && grep -q '^CST_DATABASE_URL=postgresql' /etc/cst-platform.env; then
+  echo "[1/5] Backing up PostgreSQL to ${BACKUP_DIR}/cst_pg_pre_${STAMP}.sql.gz..."
+  set -a
+  # shellcheck disable=SC1091
+  . /etc/cst-platform.env
+  set +a
+  pg_dump "${CST_DATABASE_URL}" --no-owner --no-privileges | gzip -9 > "${BACKUP_DIR}/cst_pg_pre_${STAMP}.sql.gz"
+  sha256sum "${BACKUP_DIR}/cst_pg_pre_${STAMP}.sql.gz" > "${BACKUP_DIR}/cst_pg_pre_${STAMP}.sql.gz.sha256"
+elif [[ -f "${STATE_DIR}/cst_demo.db" ]]; then
+  echo "[1/5] Backing up legacy SQLite database to ${BACKUP_DIR}/cst_demo_pre_${STAMP}.db.gz..."
   sqlite3 "${STATE_DIR}/cst_demo.db" ".backup '${BACKUP_DIR}/cst_demo_pre_${STAMP}.db'"
   gzip -f "${BACKUP_DIR}/cst_demo_pre_${STAMP}.db"
+else
+  echo "[1/5] No existing database found to back up (fresh install path)."
 fi
 
 # 2. Sync updated code (preserving venv & state DB)

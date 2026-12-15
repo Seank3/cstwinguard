@@ -18,6 +18,7 @@ import {
   X,
 } from 'lucide-react'
 import { api, downloadExport, isStaticDemoMode } from '../api'
+import { attestationToJSON, prepareRegistrationOptions } from '../components/webauthn'
 import { ActivePersona, Connector, Incident, RbacRole, TelemetryTick } from '../types'
 
 type ToastFn = (tone: 'ok' | 'warn' | 'crit' | 'info', title: string, detail?: string) => void
@@ -199,6 +200,132 @@ export const MarketplaceView: React.FC<{ persona: ActivePersona; onToast: ToastF
 }
 
 /* ==================== 10 · USERS, ORGS & RBAC ==================== */
+const SecuritySettingsPanel: React.FC<{ persona: ActivePersona; onToast: ToastFn }> = ({ persona, onToast }) => {
+  const isStatic = !persona.user_id
+  const [totpSecret, setTotpSecret] = useState('')
+  const [totpUri, setTotpUri] = useState('')
+  const [totpCode, setTotpCode] = useState('')
+  const [creds, setCreds] = useState<Array<{ id: string; label?: string | null; created_at: string }>>([])
+  const [newUser, setNewUser] = useState({ username: '', display_name: '', password: '', role_id: 'role-op', email: '' })
+  const [users, setUsers] = useState<Array<{ id: string; username: string; display_name: string; role_name: string; is_active?: boolean }>>([])
+  const isAdmin = Boolean(persona.permissions?.includes('user_admin'))
+
+  const refresh = async () => {
+    if (isStatic) return
+    try { setCreds(await api.listWebauthnCredentials()) } catch { /* non-fatal */ }
+    if (isAdmin) {
+      try { setUsers(await api.listUsers()) } catch { /* non-fatal */ }
+    }
+  }
+  useEffect(() => { void refresh() }, [isStatic, isAdmin])
+
+  const enrollTotp = async () => {
+    try {
+      const res = await api.totpEnroll()
+      setTotpSecret(res.secret); setTotpUri(res.provisioning_uri)
+      onToast('info', 'TOTP enrolment started', 'Scan the provisioning URI / secret with your authenticator, then confirm with a code.')
+    } catch (e: unknown) { onToast('crit', 'TOTP enrolment failed', (e as Error).message) }
+  }
+  const confirmTotp = async () => {
+    try {
+      await api.totpConfirm(totpCode.trim()); setTotpSecret(''); setTotpCode('')
+      onToast('ok', 'TOTP MFA enabled', 'You will be asked for an authenticator code after your password at sign-in.')
+    } catch (e: unknown) { onToast('crit', 'TOTP confirmation failed', (e as Error).message) }
+  }
+  const registerKey = async () => {
+    try {
+      if (!window.PublicKeyCredential) throw new Error('WebAuthn is not available in this browser/context (HTTPS origin required).')
+      const options = await api.webauthnRegisterOptions()
+      const cred = (await navigator.credentials.create({
+        publicKey: prepareRegistrationOptions(options as Record<string, unknown>),
+      })) as PublicKeyCredential | null
+      if (!cred) throw new Error('No security key was registered.')
+      await api.webauthnRegisterVerify(attestationToJSON(cred) as Record<string, unknown>, 'Security key')
+      onToast('ok', 'Security key registered', 'It can be used for passwordless sign-in and four-eyes step-up.')
+      await refresh()
+    } catch (e: unknown) { onToast('crit', 'Security key registration failed', (e as Error).message) }
+  }
+  const createUser = async () => {
+    try {
+      await api.createUser({ ...newUser, email: newUser.email || undefined })
+      onToast('ok', 'User created', `${newUser.username} can now sign in (share the initial password securely).`)
+      setNewUser({ username: '', display_name: '', password: '', role_id: 'role-op', email: '' })
+      await refresh()
+    } catch (e: unknown) { onToast('crit', 'User creation failed', (e as Error).message) }
+  }
+
+  if (isStatic) {
+    return (
+      <div className="cst-card p-4 text-xs text-cst-muted">
+        <span className="font-semibold text-amber-300">Static demo mode:</span> authentication, MFA and user administration require the live Enterprise backend.
+      </div>
+    )
+  }
+
+  return (
+    <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      <div className="cst-card p-4 space-y-3">
+        <div className="text-xs font-mono uppercase tracking-wider text-cst-tealSoft font-bold">My sign-in security — {persona.display_name}</div>
+        <div className="space-y-2">
+          <button onClick={() => void enrollTotp()} className="px-3 py-1.5 rounded bg-cst-elev border border-cst-borderHi text-[11px] font-semibold text-cst-ink hover:border-cst-teal">Enrol authenticator (TOTP)</button>
+          {totpSecret && (
+            <div className="space-y-2">
+              <div className="text-[11px] text-cst-muted break-all">Secret: <span className="font-mono text-cst-ink">{totpSecret}</span></div>
+              <div className="text-[10px] font-mono text-cst-dim break-all">{totpUri}</div>
+              <div className="flex gap-2">
+                <input className="px-2 py-1.5 rounded bg-cst-base border border-cst-border text-xs text-cst-ink w-36" placeholder="6-digit code" maxLength={6} value={totpCode} onChange={(e) => setTotpCode(e.target.value.replace(/\D/g, ''))} />
+                <button onClick={() => void confirmTotp()} disabled={totpCode.length !== 6} className="px-3 py-1.5 rounded bg-cst-teal text-black text-[11px] font-bold disabled:opacity-50">Confirm TOTP</button>
+              </div>
+            </div>
+          )}
+        </div>
+        <div className="space-y-2 pt-2 border-t border-cst-border">
+          <button onClick={() => void registerKey()} className="px-3 py-1.5 rounded bg-cst-elev border border-cst-borderHi text-[11px] font-semibold text-cst-ink hover:border-cst-teal">Register security key (WebAuthn/FIDO2)</button>
+          <div className="text-[11px] text-cst-muted">
+            {creds.length === 0 ? 'No security keys registered.' : creds.map((c) => (
+              <div key={c.id} className="flex items-center justify-between py-0.5">
+                <span>{c.label || 'Security key'} · <span className="font-mono text-cst-dim">{c.id.slice(0, 14)}…</span></span>
+                <button className="text-red-300 hover:text-red-200 underline underline-offset-2" onClick={() => void api.deleteWebauthnCredential(c.id).then(refresh).catch((e: unknown) => onToast('crit', 'Removal failed', (e as Error).message))}>remove</button>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {isAdmin && (
+        <div className="cst-card p-4 space-y-3">
+          <div className="text-xs font-mono uppercase tracking-wider text-cst-tealSoft font-bold">User administration (CISO/Admin)</div>
+          <div className="grid grid-cols-2 gap-2">
+            <input className="px-2 py-1.5 rounded bg-cst-base border border-cst-border text-xs text-cst-ink" placeholder="Username" value={newUser.username} onChange={(e) => setNewUser({ ...newUser, username: e.target.value })} />
+            <input className="px-2 py-1.5 rounded bg-cst-base border border-cst-border text-xs text-cst-ink" placeholder="Display name" value={newUser.display_name} onChange={(e) => setNewUser({ ...newUser, display_name: e.target.value })} />
+            <input className="px-2 py-1.5 rounded bg-cst-base border border-cst-border text-xs text-cst-ink" type="password" placeholder="Initial password (min. 12 chars)" value={newUser.password} onChange={(e) => setNewUser({ ...newUser, password: e.target.value })} />
+            <select className="px-2 py-1.5 rounded bg-cst-base border border-cst-border text-xs text-cst-ink" value={newUser.role_id} onChange={(e) => setNewUser({ ...newUser, role_id: e.target.value })}>
+              <option value="role-exec">Executive Viewer</option>
+              <option value="role-op">SOC Operator (L1)</option>
+              <option value="role-sup">SOC Supervisor (L2)</option>
+              <option value="role-fac">Facilities Engineer</option>
+              <option value="role-ciso">CISO / Security Admin</option>
+              <option value="role-contractor">External Contractor</option>
+            </select>
+          </div>
+          <button onClick={() => void createUser()} disabled={!newUser.username || !newUser.display_name || newUser.password.length < 12} className="px-3 py-1.5 rounded bg-cst-teal text-black text-[11px] font-bold disabled:opacity-50">Create user</button>
+          <div className="text-[11px] text-cst-muted space-y-1 pt-1 border-t border-cst-border max-h-44 overflow-y-auto">
+            {users.map((u) => (
+              <div key={u.id} className="flex items-center justify-between gap-2">
+                <span><span className="text-cst-ink font-semibold">{u.username}</span> · {u.display_name} · {u.role_name}{u.is_active === false ? ' · INACTIVE' : ''}</span>
+                <span className="flex gap-2 shrink-0">
+                  <button className="text-amber-300 underline underline-offset-2" onClick={() => void api.updateUser(u.id, { is_active: u.is_active === false }).then(refresh).catch((e: unknown) => onToast('crit', 'Update failed', (e as Error).message))}>{u.is_active === false ? 'enable' : 'disable'}</button>
+                  <button className="text-red-300 underline underline-offset-2" onClick={() => void api.revokeUserSessions(u.id).then(() => onToast('ok', 'Sessions revoked', u.username)).catch((e: unknown) => onToast('crit', 'Revoke failed', (e as Error).message))}>revoke sessions</button>
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
 export const IamView: React.FC<{ persona: ActivePersona; onToast: ToastFn }> = ({ persona, onToast }) => {
   const [roles, setRoles] = useState<RbacRole[]>([])
 
@@ -220,22 +347,23 @@ export const IamView: React.FC<{ persona: ActivePersona; onToast: ToastFn }> = (
 
   return (
     <div className="space-y-4">
+      <SecuritySettingsPanel persona={persona} onToast={onToast} />
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <div className="flex items-center gap-2">
             <h1 className="text-lg font-bold tracking-tight text-cst-ink">
-              Users, Multi-Tenant Orgs &amp; RBAC / ABAC Matrix
+              Users, Orgs &amp; RBAC Matrix
             </h1>
             <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-cst-teal/15 text-cst-tealSoft border border-cst-teal/30">
               10 · OIDC + FIDO2 + RLS
             </span>
           </div>
           <p className="text-xs text-cst-muted mt-0.5">
-            PostgreSQL Row-Level Security tenant isolation · Click cells to adjust tier policy (EN54 write is immutable)
+            Server-side RBAC enforced on every endpoint (CISO/Admin only for policy changes) · Click cells to adjust tier policy (EN54 write is immutable)
           </p>
         </div>
         <span className="text-[10.5px] font-mono px-2.5 py-1 rounded bg-emerald-500/10 border border-emerald-500/30 text-emerald-300">
-          SSO: Entra ID + SCIM 2.0 Synced
+          V2: local accounts + Argon2id · TOTP/WebAuthn MFA
         </span>
       </div>
 

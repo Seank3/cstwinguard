@@ -16,11 +16,12 @@ export async function detectBackendMode(): Promise<'live' | 'static'> {
 
   modeProbePromise = (async () => {
     try {
-      const res = await fetch(`${API_BASE}/api/overview?site_id=ALL`, {
+      const res = await fetch(`${API_BASE}/healthz`, {
         headers: { Accept: 'application/json' },
       })
       const ct = (res.headers.get('content-type') || '').toLowerCase()
-      // On Netlify/static hosts, SPA fallback rewrites /api/* to index.html (200 text/html) or returns 404
+      // On Netlify/static hosts, SPA fallback rewrites /healthz to index.html (200 text/html) or returns 404.
+      // (V2: /api/* requires authentication, so the public /healthz probe is used.)
       if (res.ok && ct.includes('application/json')) {
         mode = 'live'
         return 'live'
@@ -37,9 +38,13 @@ export async function detectBackendMode(): Promise<'live' | 'static'> {
 
 async function reqLive<T>(url: string, opts?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE}${url}`, {
+    credentials: 'include',
     headers: { 'Content-Type': 'application/json', ...(opts?.headers || {}) },
     ...opts,
   })
+  if (res.status === 401 && !url.startsWith('/api/auth/')) {
+    window.dispatchEvent(new CustomEvent('cst:unauthorized'))
+  }
   const text = await res.text()
   const data = text ? JSON.parse(text) : {}
   if (!res.ok) {
@@ -59,6 +64,20 @@ async function call<T>(liveFn: () => Promise<T>, staticFn: () => Promise<T>): Pr
   if (m === 'static') return staticFn()
   return liveFn()
 }
+
+const staticUnavailable = async (): Promise<never> => {
+  throw new Error('Not available in static demo mode — connect the live Enterprise backend for authentication and user administration.')
+}
+
+const staticDemoUser = (username = 'demo.operator'): import('./types').AuthUser => ({
+  id: 'static-demo-user',
+  username,
+  display_name: 'Demo Operator (Static Mode)',
+  role_id: 'static-demo',
+  role_name: 'Static Demo (unauthenticated)',
+  tenant_id: 'tnt_cst_global_01',
+  permissions: [],
+})
 
 export const api = {
   getOverview: (siteId = 'ALL') =>
@@ -253,6 +272,163 @@ export const api = {
         ),
       () => staticBackend.toggleWan(siteId, offline, actor),
     ),
+  // ---- Enterprise V2 auth (live backend; static mode is unauthenticated demo) ----
+  login: (username: string, password: string) =>
+    call(
+      () => reqLive<{ mfa_required: boolean; method?: string; pending_token?: string; user?: import('./types').AuthUser }>('/api/auth/login', { method: 'POST', body: JSON.stringify({ username, password }) }),
+      async () => ({ mfa_required: false, user: staticDemoUser(username) }),
+    ),
+  mfaTotpLogin: (pending_token: string, code: string) =>
+    call(
+      () => reqLive<{ mfa_required: boolean; user: import('./types').AuthUser }>('/api/auth/login/mfa/totp', { method: 'POST', body: JSON.stringify({ pending_token, code }) }),
+      staticUnavailable,
+    ),
+  webauthnLoginOptions: (username?: string) =>
+    call(
+      () => reqLive<Record<string, unknown>>('/api/auth/login/webauthn/options', { method: 'POST', body: JSON.stringify({ username: username || null }) }),
+      staticUnavailable,
+    ),
+  webauthnLoginVerify: (credential: Record<string, unknown>) =>
+    call(
+      () => reqLive<{ mfa_required: boolean; user: import('./types').AuthUser }>('/api/auth/login/webauthn/verify', { method: 'POST', body: JSON.stringify({ credential }) }),
+      staticUnavailable,
+    ),
+  logout: () =>
+    call(
+      () => reqLive('/api/auth/logout', { method: 'POST' }),
+      async () => ({ status: 'STATIC_DEMO_NOOP' }),
+    ),
+  me: () =>
+    call(
+      () => reqLive<import('./types').AuthUser>('/api/auth/me'),
+      async () => staticDemoUser(),
+    ),
+  passwordResetRequest: (username: string) =>
+    call(
+      () => reqLive<{ status: string; message: string; delivery?: string; dev_token?: string }>('/api/auth/password-reset/request', { method: 'POST', body: JSON.stringify({ username }) }),
+      async () => ({ status: 'OK', message: 'Static demo mode: password reset is disabled (no accounts).', delivery: 'disabled' }),
+    ),
+  passwordResetConfirm: (token: string, new_password: string) =>
+    call(
+      () => reqLive('/api/auth/password-reset/confirm', { method: 'POST', body: JSON.stringify({ token, new_password }) }),
+      staticUnavailable,
+    ),
+  changePassword: (current_password: string, new_password: string) =>
+    call(
+      () => reqLive('/api/auth/change-password', { method: 'POST', body: JSON.stringify({ current_password, new_password }) }),
+      staticUnavailable,
+    ),
+  totpEnroll: () =>
+    call(
+      () => reqLive<{ secret: string; provisioning_uri: string; message: string }>('/api/auth/mfa/totp/enroll', { method: 'POST' }),
+      staticUnavailable,
+    ),
+  totpConfirm: (code: string) =>
+    call(
+      () => reqLive('/api/auth/mfa/totp/confirm', { method: 'POST', body: JSON.stringify({ code }) }),
+      staticUnavailable,
+    ),
+  totpDisable: (code: string) =>
+    call(
+      () => reqLive('/api/auth/mfa/totp/disable', { method: 'POST', body: JSON.stringify({ code }) }),
+      staticUnavailable,
+    ),
+  webauthnRegisterOptions: () =>
+    call(
+      () => reqLive<Record<string, unknown>>('/api/auth/webauthn/register/options', { method: 'POST' }),
+      staticUnavailable,
+    ),
+  webauthnRegisterVerify: (credential: Record<string, unknown>, label?: string) =>
+    call(
+      () => reqLive('/api/auth/webauthn/register/verify', { method: 'POST', body: JSON.stringify({ credential, label: label || null }) }),
+      staticUnavailable,
+    ),
+  listWebauthnCredentials: () =>
+    call(
+      () => reqLive<Array<{ id: string; label?: string | null; created_at: string; last_used_at?: string | null }>>('/api/auth/webauthn/credentials'),
+      async () => [],
+    ),
+  deleteWebauthnCredential: (id: string) =>
+    call(
+      () => reqLive(`/api/auth/webauthn/credentials/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+      staticUnavailable,
+    ),
+  listUsers: () =>
+    call(
+      () => reqLive<import('./types').AuthUser[]>('/api/auth/users'),
+      async () => [],
+    ),
+  createUser: (body: { username: string; display_name: string; password: string; role_id: string; email?: string }) =>
+    call(
+      () => reqLive<import('./types').AuthUser>('/api/auth/users', { method: 'POST', body: JSON.stringify(body) }),
+      staticUnavailable,
+    ),
+  updateUser: (id: string, body: { display_name?: string; email?: string | null; role_id?: string; is_active?: boolean }) =>
+    call(
+      () => reqLive<import('./types').AuthUser>(`/api/auth/users/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(body) }),
+      staticUnavailable,
+    ),
+  revokeUserSessions: (id: string) =>
+    call(
+      () => reqLive(`/api/auth/users/${encodeURIComponent(id)}/revoke-sessions`, { method: 'POST' }),
+      staticUnavailable,
+    ),
+  getWsTicket: () =>
+    call(
+      () => reqLive<{ ticket: string; expires_in_seconds: number }>('/api/auth/ws-ticket', { method: 'POST' }),
+      async () => ({ ticket: '', expires_in_seconds: 0 }),
+    ),
+  // ---- Enterprise V2 four-eyes approvals ----
+  getApprovals: () =>
+    call(
+      () => reqLive<import('./types').CommandApproval[]>('/api/commands/approvals'),
+      async () => [],
+    ),
+  createApproval: (body: { asset_id: string; command: string; justification: string; incident_id?: string }) =>
+    call(
+      () => reqLive<import('./types').CommandApproval>('/api/commands/approvals', { method: 'POST', body: JSON.stringify(body) }),
+      staticUnavailable,
+    ),
+  approvalStepupTotp: (id: string, code: string) =>
+    call(
+      () => reqLive<import('./types').CommandApproval>(`/api/commands/approvals/${encodeURIComponent(id)}/stepup/totp`, { method: 'POST', body: JSON.stringify({ code }) }),
+      staticUnavailable,
+    ),
+  approvalStepupPassword: (id: string, password: string) =>
+    call(
+      () => reqLive<import('./types').CommandApproval>(`/api/commands/approvals/${encodeURIComponent(id)}/stepup/password`, { method: 'POST', body: JSON.stringify({ password }) }),
+      staticUnavailable,
+    ),
+  approvalStepupWebauthnOptions: (id: string) =>
+    call(
+      () => reqLive<Record<string, unknown>>(`/api/commands/approvals/${encodeURIComponent(id)}/stepup/webauthn/options`, { method: 'POST' }),
+      staticUnavailable,
+    ),
+  approvalStepupWebauthnVerify: (id: string, credential: Record<string, unknown>) =>
+    call(
+      () => reqLive<import('./types').CommandApproval>(`/api/commands/approvals/${encodeURIComponent(id)}/stepup/webauthn/verify`, { method: 'POST', body: JSON.stringify({ credential }) }),
+      staticUnavailable,
+    ),
+  approveApproval: (id: string) =>
+    call(
+      () => reqLive<import('./types').CommandApproval>(`/api/commands/approvals/${encodeURIComponent(id)}/approve`, { method: 'POST' }),
+      staticUnavailable,
+    ),
+  executeApprovedCommand: (body: { asset_id: string; command: string; justification: string; incident_id?: string; approval_id?: string }) =>
+    call(
+      () => reqLive<{ status: string; locked_state: string; approval_id?: string; fail_safe_note: string; audit: import('./types').AuditEntry }>('/api/commands/execute', { method: 'POST', body: JSON.stringify(body) }),
+      () => staticBackend.executeCommand({ ...body, actor_1: 'Static Demo', actor_1_role: 'Demo', actor_2: 'Static Demo Approver', fido2_pin: '0000' }),
+    ),
+  createAuditCheckpoint: () =>
+    call(
+      () => reqLive<Record<string, unknown>>('/api/audit/checkpoint', { method: 'POST' }),
+      async () => ({ simulated: true }),
+    ),
+  listAuditCheckpoints: () =>
+    call(
+      () => reqLive<Record<string, unknown>[]>('/api/audit/checkpoints'),
+      async () => [],
+    ),
   resetDemo: () =>
     call(
       () => reqLive('/api/demo/reset', { method: 'POST' }),
@@ -272,12 +448,13 @@ export function downloadExport(kind: 'kritis-xml' | 'incidents-csv' | 'audit-pro
   window.location.href = url
 }
 
-export function getWsUrl(): string {
+export function getWsUrl(ticket?: string): string {
+  const suffix = ticket ? `?ticket=${encodeURIComponent(ticket)}` : ''
   if (API_BASE) {
-    return API_BASE.replace(/^http/, 'ws') + '/ws/telemetry'
+    return API_BASE.replace(/^http/, 'ws') + '/ws/telemetry' + suffix
   }
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-  return `${proto}//${window.location.host}/ws/telemetry`
+  return `${proto}//${window.location.host}/ws/telemetry${suffix}`
 }
 
 export { makeStaticTelemetryTick }

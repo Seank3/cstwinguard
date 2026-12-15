@@ -21,9 +21,11 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   HardDrive,
+  LogOut,
 } from 'lucide-react'
 import { api, detectBackendMode, getWsUrl, makeStaticTelemetryTick } from './api'
-import { ActivePersona, Asset, Incident, OverviewData, TelemetryTick, ToastMsg, ViewId } from './types'
+import { ActivePersona, Asset, AuthUser, Incident, OverviewData, TelemetryTick, ToastMsg, ViewId } from './types'
+import { LoginView } from './components/LoginView'
 import { CommandPalette } from './components/CommandPalette'
 import { ExecutiveView } from './views/ExecutiveView'
 import { LiveOpsView } from './views/LiveOpsView'
@@ -50,12 +52,17 @@ const NAV_ITEMS: { id: ViewId; num: string; label: string; group: string; icon: 
   { id: 'health', num: '12', label: 'System Health', group: 'Platform', icon: Server },
 ]
 
-const PERSONAS: ActivePersona[] = [
-  { name: 'K. Weber (SOC Operator)', role: 'SOC Operator L1', short: 'K. Weber' },
-  { name: 'S. Hartmann (Shift Supervisor L2)', role: 'SOC Shift Supervisor', short: 'S. Hartmann' },
-  { name: 'Dr. E. Vogel (CISO / Duty Officer)', role: 'CISO Admin', short: 'Dr. Vogel' },
-  { name: 'M. Lindner (Facilities Lead)', role: 'Facilities Engineer', short: 'M. Lindner' },
-]
+// V2: there is no persona switcher. In live mode the persona is the
+// authenticated session user (GET /api/auth/me). In static demo mode a
+// clearly-labelled unauthenticated demo identity is synthesised in-browser.
+const STATIC_DEMO_PERSONA: ActivePersona = {
+  name: 'Demo Operator (Static)',
+  role: 'Static Demo — unauthenticated',
+  short: 'Demo',
+  display_name: 'Demo Operator (Static)',
+  username: 'demo.operator',
+  permissions: [],
+}
 
 const GROUPS = ['Command', 'Intelligence', 'Orchestration', 'Platform']
 
@@ -67,7 +74,8 @@ export default function App() {
   const [mobileNav, setMobileNav] = useState<boolean>(false)
   const [daylight, setDaylight] = useState<boolean>(false)
   const [paletteOpen, setPaletteOpen] = useState<boolean>(false)
-  const [personaIdx, setPersonaIdx] = useState<number>(0)
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null)
+  const [authChecked, setAuthChecked] = useState<boolean>(false)
 
   const [overview, setOverview] = useState<OverviewData | null>(null)
   const [incidents, setIncidents] = useState<Incident[]>([])
@@ -79,7 +87,64 @@ export default function App() {
   const [toasts, setToasts] = useState<ToastMsg[]>([])
   const [stormBusy, setStormBusy] = useState(false)
 
-  const persona = PERSONAS[personaIdx]
+  const persona: ActivePersona = authUser
+    ? {
+        name: `${authUser.display_name} (${authUser.username})`,
+        role: authUser.role_name,
+        short: authUser.display_name,
+        user_id: authUser.id,
+        username: authUser.username,
+        display_name: authUser.display_name,
+        role_id: authUser.role_id,
+        permissions: authUser.permissions,
+      }
+    : STATIC_DEMO_PERSONA
+
+  // --- V2 session bootstrap: live mode requires a real session; static mode is demo-only ---
+  useEffect(() => {
+    let cancelled = false
+    ;(async () => {
+      const m = await detectBackendMode()
+      if (cancelled) return
+      if (m === 'static') {
+        setStaticMode(true)
+        setAuthUser({
+          id: 'static-demo-user', username: 'demo.operator', display_name: 'Demo Operator (Static)',
+          role_id: 'static-demo', role_name: 'Static Demo (unauthenticated)', tenant_id: 'tnt_cst_global_01', permissions: [],
+        })
+        setAuthChecked(true)
+        return
+      }
+      try {
+        const me = await api.me()
+        if (!cancelled) setAuthUser(me)
+      } catch {
+        if (!cancelled) setAuthUser(null)
+      } finally {
+        if (!cancelled) setAuthChecked(true)
+      }
+    })()
+    return () => { cancelled = true }
+  }, [])
+
+  const doLogout = useCallback(async () => {
+    try { await api.logout() } catch { /* session may already be gone */ }
+    setAuthUser(null)
+    setOverview(null)
+    setIncidents([])
+    setAssets([])
+  }, [])
+
+  useEffect(() => {
+    const onUnauthorized = () => { setAuthUser(null); setOverview(null) }
+    const onLogoutRequest = () => { void doLogout() }
+    window.addEventListener('cst:unauthorized', onUnauthorized)
+    window.addEventListener('cst:logout-request', onLogoutRequest)
+    return () => {
+      window.removeEventListener('cst:unauthorized', onUnauthorized)
+      window.removeEventListener('cst:logout-request', onLogoutRequest)
+    }
+  }, [doLogout])
 
   const pushToast = useCallback((tone: ToastMsg['tone'], title: string, detail?: string) => {
     const id = `${Date.now()}-${Math.random()}`
@@ -105,8 +170,8 @@ export default function App() {
   }, [siteFilter])
 
   useEffect(() => {
-    loadCore()
-  }, [loadCore])
+    if (authUser) loadCore()
+  }, [loadCore, authUser])
 
   // Live UTC clock
   useEffect(() => {
@@ -128,25 +193,41 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey)
   }, [])
 
-  // Live WebSocket Telemetry Stream (auto-switches to clean local 2.5s ticker on static hosts like Netlify)
+  // Live WebSocket Telemetry Stream (authenticated in live mode via a
+  // 60s single-use ticket; auto-switches to a local 2.5s ticker on static hosts)
   const loadRef = useRef(loadCore)
   loadRef.current = loadCore
 
   useEffect(() => {
+    if (!authUser) return
     let ws: WebSocket | null = null
     let closed = false
     let retryTimer: number | null = null
     let simTimer: number | null = null
+    let pingTimer: number | null = null
 
-    const connectWs = () => {
+    const connectWs = async () => {
       if (closed) return
       try {
-        ws = new WebSocket(getWsUrl())
-        ws.onopen = () => setWsConnected(true)
+        let url = getWsUrl()
+        try {
+          const t = await api.getWsTicket()
+          if (t.ticket) url = getWsUrl(t.ticket)
+        } catch { /* fall back to session cookie auth */ }
+        if (closed) return
+        ws = new WebSocket(url)
+        ws.onopen = () => {
+          setWsConnected(true)
+          pingTimer = window.setInterval(() => {
+            if (ws && ws.readyState === WebSocket.OPEN) ws.send('ping')
+          }, 15000)
+        }
         ws.onmessage = (ev) => {
           try {
             const msg = JSON.parse(ev.data)
-            if (msg.type === 'telemetry_tick') {
+            if (msg.type === 'ping') {
+              ws?.send('pong')
+            } else if (msg.type === 'telemetry_tick') {
               setTick({
                 ingest_mps: msg.ingest_mps,
                 hot_path_p95_ms: msg.hot_path_p95_ms,
@@ -168,8 +249,9 @@ export default function App() {
         }
         ws.onclose = () => {
           setWsConnected(false)
+          if (pingTimer) { window.clearInterval(pingTimer); pingTimer = null }
           if (!closed) {
-            retryTimer = window.setTimeout(connectWs, 2500)
+            retryTimer = window.setTimeout(() => { void connectWs() }, 2500)
           }
         }
         ws.onerror = () => ws?.close()
@@ -187,7 +269,7 @@ export default function App() {
         simTimer = window.setInterval(() => setTick(makeStaticTelemetryTick()), 2500)
       } else {
         setStaticMode(false)
-        connectWs()
+        void connectWs()
       }
     })
 
@@ -195,9 +277,10 @@ export default function App() {
       closed = true
       if (retryTimer) clearTimeout(retryTimer)
       if (simTimer) clearInterval(simTimer)
+      if (pingTimer) clearInterval(pingTimer)
       ws?.close()
     }
-  }, [])
+  }, [authUser])
 
   const navigate = (nextView: ViewId, incId?: string) => {
     if (incId) setSelectedIncId(incId)
@@ -207,6 +290,10 @@ export default function App() {
 
   const triggerStorm = async () => {
     if (stormBusy) return
+    if (!staticMode && !persona.permissions?.includes('user_admin')) {
+      pushToast('warn', 'Alarm-storm simulator unavailable', 'Demo simulation endpoints require CST_DEMO_MODE and the CISO/Admin role. Contact an administrator.')
+      return
+    }
     setStormBusy(true)
     try {
       const targetSite = siteFilter === 'ALL' ? 'SITE-FRA01' : siteFilter
@@ -245,7 +332,7 @@ export default function App() {
                 CONNECTED SYSTEMS
               </div>
               <div className="text-[8.5px] font-mono text-cst-tealSoft tracking-widest uppercase">
-                PROTOTYPE v1.0
+                ENTERPRISE v2.0
               </div>
             </div>
           )}
@@ -329,6 +416,18 @@ export default function App() {
     </div>
   )
 
+  if (!authChecked) {
+    return (
+      <div className="h-full flex items-center justify-center bg-cst-base text-xs font-mono text-cst-tealSoft animate-pulse">
+        Initializing CST Enterprise Control Plane…
+      </div>
+    )
+  }
+
+  if (!authUser) {
+    return <LoginView onAuthenticated={(u) => setAuthUser(u)} />
+  }
+
   return (
     <div className={`${daylight ? 'daylight' : ''} h-full flex bg-cst-base text-cst-ink overflow-hidden`}>
       {/* Desktop Rail */}
@@ -401,19 +500,24 @@ export default function App() {
               <span className="hidden md:inline">{stormBusy ? 'Fusing…' : 'Storm'}</span>
             </button>
 
-            {/* Operator Role Switcher */}
-            <select
-              value={personaIdx}
-              onChange={(e) => setPersonaIdx(Number(e.target.value))}
-              aria-label="Active demo operator persona"
-              className="hidden sm:block px-2 py-1 rounded-md bg-cst-base border border-cst-border text-[11px] text-cst-ink focus:outline-none max-w-[140px]"
+            {/* Authenticated user (V2: server session, no persona switcher) */}
+            <span
+              className="hidden sm:inline-flex items-center gap-1.5 px-2 py-1 rounded-md bg-cst-base border border-cst-border text-[11px] text-cst-ink max-w-[190px]"
+              title={staticMode ? 'Static demo mode — unauthenticated browser simulation' : `Signed in as ${persona.name}`}
             >
-              {PERSONAS.map((p, idx) => (
-                <option key={p.name} value={idx}>
-                  {p.short} ({p.role.split(' ')[0]})
-                </option>
-              ))}
-            </select>
+              <span className="truncate">{persona.short}</span>
+              <span className="text-[9px] font-mono text-cst-dim truncate">{staticMode ? 'STATIC DEMO' : persona.role}</span>
+            </span>
+            {!staticMode && (
+              <button
+                onClick={() => void doLogout()}
+                className="p-1.5 rounded-md bg-cst-base border border-cst-border text-cst-muted hover:text-cst-ink"
+                title="Sign out (revokes this session)"
+                aria-label="Sign out"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+              </button>
+            )}
 
             <button
               onClick={() => setDaylight((d) => !d)}
