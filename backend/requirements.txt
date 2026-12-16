@@ -1,3 +1,10 @@
+# CST Platform Enterprise V2.0 — production backend dependencies
 fastapi>=0.115.0,<1.0.0
 uvicorn[standard]>=0.32.0,<1.0.0
 pydantic>=2.9.0,<3.0.0
+# V2 security & persistence
+argon2-cffi>=23.1.0,<27.0.0
+cryptography>=43.0.0
+pyotp>=2.9.0
+webauthn>=2.0.0,<4.0.0
+psycopg[binary]>=3.2.0

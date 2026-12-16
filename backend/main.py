@@ -1,7 +1,11 @@
 import asyncio
 import csv
+import hashlib
+import hmac
 import io
 import json
+import logging
+import secrets
 import os
 import random
 import time
@@ -9,40 +13,24 @@ from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional, Set
 from xml.sax.saxutils import escape as xml_escape
 
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from copilot import run_sovereign_copilot
-from database import append_audit, get_conn, init_db, iso_now, verify_audit_chain
+from config import get_settings, validate_runtime_dev, validate_runtime_production
+from database import TENANT_ID, append_audit, dialect, get_conn, init_db, iso_now, verify_audit_chain
+from auth import CurrentUser, get_current_user, require_permission, resolve_ws_user
+from auth import router as auth_router
+from approvals import ExecuteCommandRequest, execute_command
+from approvals import router as approvals_router
+from realtime import hub
 
-# -------------------- Connection Manager for WebSockets --------------------
-class TelemetryHub:
-    def __init__(self) -> None:
-        self.clients: Set[WebSocket] = set()
+log = logging.getLogger("cst.main")
+_DEV_AUDIT_KEY = secrets.token_hex(32)  # ephemeral dev-only checkpoint key (see config warnings)
 
-    async def connect(self, ws: WebSocket) -> None:
-        await ws.accept()
-        self.clients.add(ws)
-
-    def disconnect(self, ws: WebSocket) -> None:
-        self.clients.discard(ws)
-
-    async def broadcast(self, message: Dict[str, Any]) -> None:
-        dead = []
-        raw = json.dumps(message)
-        for ws in list(self.clients):
-            try:
-                await ws.send_text(raw)
-            except Exception:
-                dead.append(ws)
-        for ws in dead:
-            self.clients.discard(ws)
-
-
-hub = TelemetryHub()
 START_TIME = time.time()
 
 
@@ -74,6 +62,7 @@ async def telemetry_simulator_loop() -> None:
             pwr_val = round((pwr["metric_value"] if pwr else 1284.0) + random.uniform(-16.0, 19.0), 1)
             msg = {
                 "type": "telemetry_tick",
+                "source": "SIMULATED",
                 "ts": iso_now(),
                 "ingest_mps": random.randint(2780, 3290),
                 "hot_path_p95_ms": random.randint(148, 224),
@@ -94,6 +83,10 @@ async def telemetry_simulator_loop() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    _settings = get_settings()
+    validate_runtime_production(_settings)  # fail fast in production on unsafe config
+    for _warning in validate_runtime_dev(_settings):
+        log.warning("config: %s", _warning)
     init_db()
     task = asyncio.create_task(telemetry_simulator_loop())
     try:
@@ -109,23 +102,126 @@ app = FastAPI(
         "All operational telemetry is simulated for demonstration. "
         "CST is an independent clean-room concept and is not currently integrated with Advancis WinGuard."
     ),
-    version="1.0.0-demo",
+    version="2.0.0-enterprise",
     docs_url="/api/docs",
     redoc_url="/api/redoc",
     openapi_url="/api/openapi.json",
     lifespan=lifespan,
 )
 
-_raw_origins = os.environ.get("CST_ALLOWED_ORIGINS", "*").strip()
-_allow_origins = [o.strip() for o in _raw_origins.split(",") if o.strip()] if _raw_origins else ["*"]
+class SecurityHeadersMiddleware:
+    """Adds baseline security headers to every HTTP response (V2 hardening).
 
+    Previously these existed only at the Nginx/Netlify edge; the app now
+    sets them itself so direct-to-backend deployments are not bare.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        settings = get_settings()
+        connect_src = os.environ.get("CST_CSP_CONNECT_SRC", "'self' ws: wss:")
+        forwarded_proto = ""
+        for key, value in scope.get("headers", []):
+            if key == b"x-forwarded-proto":
+                forwarded_proto = value.decode("latin-1")
+        headers = {
+            "Content-Security-Policy": (
+                f"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                f"img-src 'self' data: blob:; font-src 'self' data:; connect-src {connect_src}; "
+                "frame-ancestors 'self'; base-uri 'self'; object-src 'none'"
+            ),
+            "X-Content-Type-Options": "nosniff",
+            "X-Frame-Options": "SAMEORIGIN",
+            "Referrer-Policy": "strict-origin-when-cross-origin",
+            "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+        }
+        if settings.is_production or forwarded_proto == "https" or scope.get("scheme") == "https":
+            headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+
+        async def send_wrapper(message):
+            if message.get("type") == "http.response.start":
+                existing = {
+                    k.decode("latin-1").lower() for k, _ in message.get("headers", [])
+                }
+                extra = [
+                    (k.lower().encode("latin-1"), v.encode("latin-1"))
+                    for k, v in headers.items()
+                    if k.lower() not in existing
+                ]
+                message = dict(message)
+                message["headers"] = list(message.get("headers", [])) + extra
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
+
+
+class RateLimitMiddleware:
+    """In-app sliding-window rate limiting per client IP (defence in depth
+    behind the Nginx zones). Login-specific throttling by username/account
+    lockout lives in auth.py; this bounds overall API abuse."""
+
+    LIMITS = (("/api/copilot", 60), ("/api/auth/login", 60), ("/api/", 300))
+
+    def __init__(self, app):
+        self.app = app
+        self.buckets = {}
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http" or scope.get("method") == "OPTIONS":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path", "")
+        limit = None
+        for prefix, value in self.LIMITS:
+            if path.startswith(prefix):
+                limit = value
+                break
+        if limit is None:
+            await self.app(scope, receive, send)
+            return
+        ip = "unknown"
+        for key, value in scope.get("headers", []):
+            if key == b"x-forwarded-for":
+                ip = value.decode("latin-1").split(",")[0].strip()
+                break
+        if ip == "unknown" and scope.get("client"):
+            ip = scope["client"][0]
+        bucket_key = (ip, path.split("/")[2] if path.startswith("/api/") and len(path.split("/")) > 2 else "api")
+        now = time.time()
+        stamps = [t for t in self.buckets.get(bucket_key, []) if now - t < 60]
+        if len(stamps) >= limit:
+            body = json.dumps({"detail": "Rate limit exceeded; slow down and retry shortly"}).encode("utf-8")
+            await send({"type": "http.response.start", "status": 429, "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]})
+            await send({"type": "http.response.body", "body": body})
+            return
+        stamps.append(now)
+        self.buckets[bucket_key] = stamps
+        await self.app(scope, receive, send)
+
+
+_settings = get_settings()
+# Fail closed: get_settings() supplies localhost dev origins by default and
+# validate_runtime_production() refuses '*' in production. Credentials are
+# only allowed for an explicit origin list (never combined with '*').
+_allow_origins = _settings.allowed_origins
+_allow_credentials = "*" not in _allow_origins
+
+app.add_middleware(SecurityHeadersMiddleware)
+app.add_middleware(RateLimitMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_allow_origins,
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_credentials=_allow_credentials,
+    allow_methods=["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization"],
 )
+app.include_router(auth_router)
+app.include_router(approvals_router)
 
 
 @app.get("/healthz", include_in_schema=False)
@@ -134,6 +230,9 @@ def healthz():
 
 
 # -------------------- Pydantic Models --------------------
+# V2 note: legacy `actor`/`actor_role` fields below are accepted for
+# request-shape compatibility but IGNORED for identity and audit — the
+# authenticated session user (Depends(get_current_user)) is authoritative.
 class IncidentStateUpdate(BaseModel):
     state: str = Field(..., pattern="^(OPEN|ACKED|INVESTIGATING|RESOLVED)$")
     actor: str = "K. Weber (SOC Op)"
@@ -148,15 +247,8 @@ class SopStepToggle(BaseModel):
     actor_role: str = "SOC Operator"
 
 
-class PhysicalCommandRequest(BaseModel):
-    asset_id: str
-    command: str
-    actor_1: str
-    actor_1_role: str = "SOC Shift Supervisor"
-    actor_2: Optional[str] = None
-    fido2_pin: Optional[str] = None
-    justification: str = Field(..., min_length=4)
-    incident_id: Optional[str] = None
+# NOTE (V2): PhysicalCommandRequest removed — Tier-3 execution now uses
+# approvals.ExecuteCommandRequest (approval_id-bound; body actor_* ignored).
 
 
 class CopilotRequest(BaseModel):
@@ -246,7 +338,8 @@ def _compute_blast_radius(assets: List[Dict[str, Any]], root_id: str) -> Dict[st
 
 # -------------------- Core Overview & Analytics --------------------
 @app.get("/api/overview")
-def get_overview(site_id: str = Query("ALL")):
+def get_overview(site_id: str = Query("ALL"), current_user: CurrentUser = Depends(get_current_user)):
+    require_permission(current_user, "tier0_read")
     conn = get_conn()
     sites = [dict(r) for r in conn.execute("SELECT * FROM sites ORDER BY risk_score DESC").fetchall()]
     for s in sites:
@@ -324,7 +417,8 @@ def get_overview(site_id: str = Query("ALL")):
 
 # -------------------- Incidents & Live Ops --------------------
 @app.get("/api/incidents")
-def list_incidents(site_id: str = Query("ALL")):
+def list_incidents(site_id: str = Query("ALL"), current_user: CurrentUser = Depends(get_current_user)):
+    require_permission(current_user, "tier0_read")
     conn = get_conn()
     if site_id == "ALL":
         rows = conn.execute("SELECT * FROM incidents ORDER BY CASE state WHEN 'OPEN' THEN 1 WHEN 'INVESTIGATING' THEN 2 WHEN 'ACKED' THEN 3 ELSE 4 END, risk_score DESC").fetchall()
@@ -335,7 +429,8 @@ def list_incidents(site_id: str = Query("ALL")):
 
 
 @app.patch("/api/incidents/{inc_id}/state")
-async def update_incident_state(inc_id: str, body: IncidentStateUpdate):
+async def update_incident_state(inc_id: str, body: IncidentStateUpdate, current_user: CurrentUser = Depends(get_current_user)):
+    require_permission(current_user, "tier1_sop")
     conn = get_conn()
     row = conn.execute("SELECT * FROM incidents WHERE id=?", (inc_id,)).fetchone()
     if not row:
@@ -346,15 +441,15 @@ async def update_incident_state(inc_id: str, body: IncidentStateUpdate):
     timeline = inc["timeline"]
     timeline.append({
         "ts": iso_now(),
-        "actor": body.actor,
+        "actor": current_user.display_name,
         "note": body.note or f"Transitioned status {old_state} → {body.state}.",
     })
     conn.execute(
         "UPDATE incidents SET state=?, assignee=?, timeline_json=? WHERE id=?",
-        (body.state, body.actor if body.state != "OPEN" else inc["assignee"], json.dumps(timeline), inc_id),
+        (body.state, current_user.display_name if body.state != "OPEN" else inc["assignee"], json.dumps(timeline), inc_id),
     )
     audit_entry = append_audit(
-        conn, body.actor, body.actor_role, f"INCIDENT_{body.state}", inc_id,
+        conn, current_user.audit_actor(), current_user.role_name, f"INCIDENT_{body.state}", inc_id,
         {"from": old_state, "to": body.state, "note": body.note or ""}, tier=1,
     )
     conn.commit()
@@ -365,7 +460,8 @@ async def update_incident_state(inc_id: str, body: IncidentStateUpdate):
 
 
 @app.patch("/api/incidents/{inc_id}/sop")
-async def toggle_sop_step(inc_id: str, body: SopStepToggle):
+async def toggle_sop_step(inc_id: str, body: SopStepToggle, current_user: CurrentUser = Depends(get_current_user)):
+    require_permission(current_user, "tier1_sop")
     conn = get_conn()
     row = conn.execute("SELECT * FROM incidents WHERE id=?", (inc_id,)).fetchone()
     if not row:
@@ -382,7 +478,7 @@ async def toggle_sop_step(inc_id: str, body: SopStepToggle):
         raise HTTPException(404, "SOP step not found")
     inc["timeline"].append({
         "ts": iso_now(),
-        "actor": body.actor,
+        "actor": current_user.display_name,
         "note": f"SOP step {body.step_id} marked {'DONE' if body.done else 'PENDING'}.",
     })
     conn.execute(
@@ -390,7 +486,7 @@ async def toggle_sop_step(inc_id: str, body: SopStepToggle):
         (json.dumps(inc["sop_steps"]), json.dumps(inc["timeline"]), inc_id),
     )
     audit_entry = append_audit(
-        conn, body.actor, body.actor_role, "SOP_STEP_UPDATED", inc_id,
+        conn, current_user.audit_actor(), current_user.role_name, "SOP_STEP_UPDATED", inc_id,
         {"step_id": body.step_id, "done": body.done}, tier=1,
     )
     conn.commit()
@@ -401,8 +497,14 @@ async def toggle_sop_step(inc_id: str, body: SopStepToggle):
 
 
 @app.post("/api/simulate/alarm-storm")
-async def simulate_alarm_storm(site_id: str = Query("SITE-FRA01")):
-    """Injects a burst of 12 simulated raw cross-domain events and fuses them into 1 correlated P1 incident."""
+async def simulate_alarm_storm(site_id: str = Query("SITE-FRA01"), current_user: CurrentUser = Depends(get_current_user)):
+    """Injects a burst of 12 simulated raw cross-domain events and fuses them into 1 correlated P1 incident.
+
+    DEMO ONLY: disabled unless CST_DEMO_MODE=true, admin role required.
+    """
+    if not get_settings().demo_mode:
+        raise HTTPException(404, "Not found")
+    require_permission(current_user, "user_admin")
     conn = get_conn()
     sc = conn.execute("SELECT * FROM sites WHERE id=?", (site_id,)).fetchone()
     if not sc:
@@ -454,91 +556,22 @@ async def simulate_alarm_storm(site_id: str = Query("SITE-FRA01")):
 
 # -------------------- Tier 3 Physical Commands (4-Eyes + EN54 Interlock) --------------------
 @app.post("/api/commands/execute")
-async def execute_physical_command(body: PhysicalCommandRequest):
-    conn = get_conn()
-    asset_row = conn.execute("SELECT * FROM assets WHERE id=?", (body.asset_id,)).fetchone()
-    if not asset_row:
-        conn.close()
-        raise HTTPException(404, "Asset not found")
-    asset = _parse_asset(asset_row)
+async def execute_physical_command(body: ExecuteCommandRequest, current_user: CurrentUser = Depends(get_current_user)):
+    """Execute under an APPROVED four-eyes record (see approvals.py).
 
-    # HARDWIRED LIFE-SAFETY INTERLOCK (EN54 / Fire Panels — NEVER writable!)
-    if asset["is_life_safety"] or "fire" in body.command.lower() or asset["domain"] == "fire":
-        audit_entry = append_audit(
-            conn, body.actor_1, body.actor_1_role, "EN54_WRITE_BLOCKED", body.asset_id,
-            {"attempted_command": body.command, "reason": "HARDWIRED_EN54_READ_ONLY_INTERLOCK", "justification": body.justification},
-            tier=3, approver_id=body.actor_2,
-        )
-        conn.commit()
-        conn.close()
-        await hub.broadcast({"type": "security_alert", "code": "EN54_WRITE_BLOCKED", "asset_id": body.asset_id, "audit": audit_entry})
-        return JSONResponse(
-            status_code=403,
-            content={
-                "error": "EN54_READ_ONLY_INTERLOCK",
-                "message": (
-                    f"HARD-BLOCKED: '{asset['name']}' is a certified life-safety / EN54 panel. "
-                    "Software write, mute, or suppression commands are physically disabled in CST code and wiring. "
-                    "Use the dedicated certified local fire panel keyswitch. This attempt was logged as a P1 audit alert."
-                ),
-                "audit": audit_entry,
-            },
-        )
-
-    # Tier 3 4-Eyes Dual Authorization check
-    if not body.actor_2 or not body.actor_2.strip():
-        conn.close()
-        raise HTTPException(400, "Tier 3 physical commands require a second independent approver (4-Eyes Dual Authorization).")
-    if body.actor_2.strip().lower() == body.actor_1.strip().lower():
-        conn.close()
-        raise HTTPException(400, "Segregation-of-Duties violation: Approver 2 cannot be the same user as Approver 1.")
-    if not body.fido2_pin or len(body.fido2_pin.strip()) < 4:
-        conn.close()
-        raise HTTPException(400, "Step-up FIDO2 WebAuthn / security PIN verification required.")
-
-    new_lock = "LOCKDOWN_FAILSAFE" if "lock" in body.command.lower() else "OVERRIDE_ACTIVE"
-    if "unlock" in body.command.lower() or "restore" in body.command.lower():
-        new_lock = "SECURED"
-
-    conn.execute("UPDATE assets SET locked_state=?, last_seen=? WHERE id=?", (new_lock, iso_now(), body.asset_id))
-    if body.incident_id:
-        inc_row = conn.execute("SELECT timeline_json FROM incidents WHERE id=?", (body.incident_id,)).fetchone()
-        if inc_row:
-            tl = json.loads(inc_row["timeline_json"])
-            tl.append({
-                "ts": iso_now(),
-                "actor": f"{body.actor_1} + {body.actor_2} (4-Eyes FIDO2)",
-                "note": f"Executed Tier 3 command '{body.command}' on {body.asset_id} → {new_lock} (Fail-safe emergency egress preserved). Reason: {body.justification}",
-            })
-            conn.execute("UPDATE incidents SET timeline_json=? WHERE id=?", (json.dumps(tl), body.incident_id))
-
-    audit_entry = append_audit(
-        conn, body.actor_1, body.actor_1_role, "TIER3_COMMAND_EXECUTED", body.asset_id,
-        {
-            "command": body.command,
-            "resulting_state": new_lock,
-            "fail_safe_egress": "PRESERVED",
-            "fido2_verified": True,
-            "justification": body.justification,
-            "simulated_notice": "Demo execution only — no live physical relay energized.",
-        },
-        tier=3, approver_id=body.actor_2.strip(),
-    )
-    conn.commit()
-    conn.close()
-    await hub.broadcast({"type": "command_executed", "asset_id": body.asset_id, "locked_state": new_lock, "audit": audit_entry})
-    return {
-        "status": "EXECUTED_SIMULATED",
-        "asset_id": body.asset_id,
-        "locked_state": new_lock,
-        "fail_safe_note": "Simulated Tier 3 execution logged. Emergency power-loss egress unlock remains mechanically preserved.",
-        "audit": audit_entry,
-    }
+    EN54/life-safety attempts are hard-blocked and audit-logged (403).
+    Legacy body fields actor_1/actor_2/fido2_pin are ignored.
+    """
+    status, payload = await execute_command(current_user, body, hub)
+    if status == 403 and payload.get("error") == "EN54_READ_ONLY_INTERLOCK":
+        return JSONResponse(status_code=403, content=payload)
+    return payload
 
 
 # -------------------- Assets, Digital Twin & Blast Radius --------------------
 @app.get("/api/assets")
-def list_assets(site_id: str = Query("ALL"), domain: str = Query("ALL")):
+def list_assets(site_id: str = Query("ALL"), domain: str = Query("ALL"), current_user: CurrentUser = Depends(get_current_user)):
+    require_permission(current_user, "tier0_read")
     conn = get_conn()
     q = "SELECT * FROM assets WHERE 1=1"
     params: List[Any] = []
@@ -555,7 +588,8 @@ def list_assets(site_id: str = Query("ALL"), domain: str = Query("ALL")):
 
 
 @app.get("/api/assets/{asset_id}/blast-radius")
-def get_blast_radius(asset_id: str):
+def get_blast_radius(asset_id: str, current_user: CurrentUser = Depends(get_current_user)):
+    require_permission(current_user, "tier0_read")
     conn = get_conn()
     assets = [_parse_asset(r) for r in conn.execute("SELECT * FROM assets").fetchall()]
     conn.close()
@@ -563,7 +597,8 @@ def get_blast_radius(asset_id: str):
 
 
 @app.patch("/api/assets/{asset_id}/brick")
-def update_brick_class(asset_id: str, body: BrickTagUpdate):
+def update_brick_class(asset_id: str, body: BrickTagUpdate, current_user: CurrentUser = Depends(get_current_user)):
+    require_permission(current_user, "tier1_sop")
     conn = get_conn()
     row = conn.execute("SELECT id, brick_class FROM assets WHERE id=?", (asset_id,)).fetchone()
     if not row:
@@ -572,7 +607,7 @@ def update_brick_class(asset_id: str, body: BrickTagUpdate):
     old_bc = row["brick_class"]
     conn.execute("UPDATE assets SET brick_class=?, brick_confidence=1.0 WHERE id=?", (body.brick_class, asset_id))
     audit_entry = append_audit(
-        conn, body.actor, "OT Engineer", "BRICK_TAG_VERIFIED", asset_id,
+        conn, current_user.audit_actor(), current_user.role_name, "BRICK_TAG_VERIFIED", asset_id,
         {"old": old_bc, "new": body.brick_class, "confidence": 1.0}, tier=1,
     )
     conn.commit()
@@ -583,12 +618,14 @@ def update_brick_class(asset_id: str, body: BrickTagUpdate):
 
 # -------------------- AI Copilot --------------------
 @app.post("/api/copilot/query")
-def query_copilot(body: CopilotRequest):
+def query_copilot(body: CopilotRequest, current_user: CurrentUser = Depends(get_current_user)):
+    require_permission(current_user, "tier0_read")
     conn = get_conn()
     res = run_sovereign_copilot(conn, body.query, body.site_id)
+    res["source"] = "SIMULATED"  # V2: labelled rule-based demo copilot, never a live AI claim
     action = "COPILOT_INJECTION_BLOCKED" if res["status"] == "BLOCKED_INJECTION" else "COPILOT_QUERY_RO"
     audit_entry = append_audit(
-        conn, body.actor, "Operator", action, f"scope:{body.site_id}",
+        conn, current_user.audit_actor(), current_user.role_name, action, f"scope:{body.site_id}",
         {"query_excerpt": body.query[:120], "status": res["status"], "citations": len(res["citations"])},
         tier=0,
     )
@@ -600,7 +637,8 @@ def query_copilot(body: CopilotRequest):
 
 # -------------------- Predictive Maintenance --------------------
 @app.get("/api/predictive")
-def list_predictive():
+def list_predictive(current_user: CurrentUser = Depends(get_current_user)):
+    require_permission(current_user, "tier0_read")
     conn = get_conn()
     rows = conn.execute("SELECT * FROM predictive_alerts ORDER BY prob_30d DESC").fetchall()
     conn.close()
@@ -614,7 +652,8 @@ def list_predictive():
 
 
 @app.post("/api/predictive/{pred_id}/cmms")
-def sync_cmms_ticket(pred_id: str, body: CmmsSyncRequest):
+def sync_cmms_ticket(pred_id: str, body: CmmsSyncRequest, current_user: CurrentUser = Depends(get_current_user)):
+    require_permission(current_user, "tier1_sop")
     conn = get_conn()
     row = conn.execute("SELECT * FROM predictive_alerts WHERE id=?", (pred_id,)).fetchone()
     if not row:
@@ -625,7 +664,7 @@ def sync_cmms_ticket(pred_id: str, body: CmmsSyncRequest):
     st = "SYNCED_SAP" if body.target_system == "SAP_PM" else "SYNCED_SERVICENOW"
     conn.execute("UPDATE predictive_alerts SET cmms_status=?, cmms_ticket_id=? WHERE id=?", (st, tkt, pred_id))
     audit_entry = append_audit(
-        conn, body.actor, "Facilities Lead", "CMMS_TICKET_CREATED", row["asset_id"],
+        conn, current_user.audit_actor(), current_user.role_name, "CMMS_TICKET_CREATED", row["asset_id"],
         {"alert_id": pred_id, "system": body.target_system, "ticket_id": tkt, "simulated": True}, tier=1,
     )
     conn.commit()
@@ -635,7 +674,8 @@ def sync_cmms_ticket(pred_id: str, body: CmmsSyncRequest):
 
 # -------------------- Workflows (Temporal DAGs) --------------------
 @app.get("/api/workflows")
-def list_workflows():
+def list_workflows(current_user: CurrentUser = Depends(get_current_user)):
+    require_permission(current_user, "tier0_read")
     conn = get_conn()
     rows = conn.execute("SELECT * FROM workflows ORDER BY id ASC").fetchall()
     conn.close()
@@ -651,7 +691,8 @@ def list_workflows():
 
 
 @app.post("/api/workflows/{wf_id}/dry-run")
-def dry_run_workflow(wf_id: str, body: WorkflowDryRunRequest):
+def dry_run_workflow(wf_id: str, body: WorkflowDryRunRequest, current_user: CurrentUser = Depends(get_current_user)):
+    require_permission(current_user, "tier1_sop")
     conn = get_conn()
     row = conn.execute("SELECT * FROM workflows WHERE id=?", (wf_id,)).fetchone()
     if not row:
@@ -685,7 +726,7 @@ def dry_run_workflow(wf_id: str, body: WorkflowDryRunRequest):
         })
     conn.execute("UPDATE workflows SET runs_30d=runs_30d+1, last_run_at=? WHERE id=?", (iso_now(), wf_id))
     audit_entry = append_audit(
-        conn, body.actor, "Security Architect", "WORKFLOW_DRY_RUN", wf_id,
+        conn, current_user.audit_actor(), current_user.role_name, "WORKFLOW_DRY_RUN", wf_id,
         {"nodes_checked": len(nodes), "en54_write_attempt": False, "4eyes_approved": body.simulate_4eyes_approved},
         tier=0,
     )
@@ -701,7 +742,8 @@ def dry_run_workflow(wf_id: str, body: WorkflowDryRunRequest):
 
 # -------------------- Marketplace Connectors --------------------
 @app.get("/api/connectors")
-def list_connectors():
+def list_connectors(current_user: CurrentUser = Depends(get_current_user)):
+    require_permission(current_user, "tier0_read")
     conn = get_conn()
     rows = conn.execute("SELECT * FROM connectors ORDER BY is_conceptual ASC, installed DESC, name ASC").fetchall()
     conn.close()
@@ -717,7 +759,8 @@ def list_connectors():
 
 
 @app.patch("/api/connectors/{conn_id}")
-def toggle_connector(conn_id: str, body: ConnectorToggleRequest):
+def toggle_connector(conn_id: str, body: ConnectorToggleRequest, current_user: CurrentUser = Depends(get_current_user)):
+    require_permission(current_user, "tier2_soft_action")
     conn = get_conn()
     row = conn.execute("SELECT * FROM connectors WHERE id=?", (conn_id,)).fetchone()
     if not row:
@@ -731,7 +774,7 @@ def toggle_connector(conn_id: str, body: ConnectorToggleRequest):
         )
     conn.execute("UPDATE connectors SET installed=? WHERE id=?", (1 if body.installed else 0, conn_id))
     audit_entry = append_audit(
-        conn, body.actor, "IT Admin", "CONNECTOR_INSTALLED" if body.installed else "CONNECTOR_REMOVED", conn_id,
+        conn, current_user.audit_actor(), current_user.role_name, "CONNECTOR_INSTALLED" if body.installed else "CONNECTOR_REMOVED", conn_id,
         {"version": row["version"], "sbom_verified": True}, tier=1,
     )
     conn.commit()
@@ -741,7 +784,8 @@ def toggle_connector(conn_id: str, body: ConnectorToggleRequest):
 
 # -------------------- IAM / RBAC --------------------
 @app.get("/api/rbac")
-def get_rbac():
+def get_rbac(current_user: CurrentUser = Depends(get_current_user)):
+    require_permission(current_user, "tier0_read")
     conn = get_conn()
     rows = [dict(r) for r in conn.execute("SELECT * FROM rbac_roles").fetchall()]
     conn.close()
@@ -752,7 +796,8 @@ def get_rbac():
 
 
 @app.patch("/api/rbac/{role_id}")
-def update_rbac(role_id: str, body: RbacToggleRequest):
+def update_rbac(role_id: str, body: RbacToggleRequest, current_user: CurrentUser = Depends(get_current_user)):
+    require_permission(current_user, "rbac_admin")
     if body.field == "en54_write" and body.value == 1:
         raise HTTPException(
             403,
@@ -763,9 +808,14 @@ def update_rbac(role_id: str, body: RbacToggleRequest):
     if not row:
         conn.close()
         raise HTTPException(404, "Role not found")
-    conn.execute(f"UPDATE rbac_roles SET {body.field}=? WHERE role_id=?", (body.value, role_id))
+    _rbac_columns = {
+        "tier0_read": "tier0_read", "tier1_sop": "tier1_sop",
+        "tier2_soft_action": "tier2_soft_action",
+        "tier3_physical_4eyes": "tier3_physical_4eyes", "en54_write": "en54_write",
+    }
+    conn.execute(f"UPDATE rbac_roles SET {_rbac_columns[body.field]}=? WHERE role_id=?", (body.value, role_id))
     audit_entry = append_audit(
-        conn, body.actor, "CISO Admin", "RBAC_POLICY_UPDATED", role_id,
+        conn, current_user.audit_actor(), current_user.role_name, "RBAC_POLICY_UPDATED", role_id,
         {"field": body.field, "value": bool(body.value)}, tier=2,
     )
     conn.commit()
@@ -775,7 +825,8 @@ def update_rbac(role_id: str, body: RbacToggleRequest):
 
 # -------------------- Immutable Audit Vault --------------------
 @app.get("/api/audit")
-def list_audit(limit: int = Query(50, ge=1, le=200)):
+def list_audit(limit: int = Query(50, ge=1, le=200), current_user: CurrentUser = Depends(get_current_user)):
+    require_permission(current_user, "audit_read")
     conn = get_conn()
     rows = conn.execute("SELECT * FROM audit_log_worm ORDER BY seq_id DESC LIMIT ?", (limit,)).fetchall()
     conn.close()
@@ -787,17 +838,100 @@ def list_audit(limit: int = Query(50, ge=1, le=200)):
     return out
 
 
+def _audit_signing_key():
+    settings = get_settings()
+    if len(settings.audit_hmac_key) >= 16:
+        return settings.audit_hmac_key.encode("utf-8"), settings.audit_key_id
+    return _DEV_AUDIT_KEY.encode("utf-8"), "ephemeral-dev"
+
+
+def _checkpoint_signature(tenant_id: str, seq_head: int, head_hash: str, merkle_root: str, total_records: int, intact: bool, created_at: str) -> str:
+    key, _kid = _audit_signing_key()
+    raw = f"{tenant_id}|{seq_head}|{head_hash}|{merkle_root}|{total_records}|{1 if intact else 0}|{created_at}"
+    return hmac.new(key, raw.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
 @app.get("/api/audit/verify")
-def check_audit_integrity(simulate_tamper_seq: Optional[int] = Query(None)):
+def check_audit_integrity(simulate_tamper_seq: Optional[int] = Query(None), current_user: CurrentUser = Depends(get_current_user)):
+    require_permission(current_user, "tier0_read")
+    settings = get_settings()
+    # The 1-bit tamper simulation is a demo/testing aid only; outside demo
+    # mode the parameter is ignored so verification always reflects reality.
+    effective_tamper = simulate_tamper_seq if settings.demo_mode else None
     conn = get_conn()
-    res = verify_audit_chain(conn, simulate_tamper_seq=simulate_tamper_seq)
+    res = verify_audit_chain(conn, simulate_tamper_seq=effective_tamper)
+    res["simulated_tamper_honoured"] = effective_tamper is not None
+    if simulate_tamper_seq is not None and not settings.demo_mode:
+        res["warning"] = "simulate_tamper_seq ignored: tamper simulation is only honoured when CST_DEMO_MODE=true"
+    latest = conn.execute("SELECT * FROM audit_checkpoints ORDER BY id DESC LIMIT 1").fetchone()
     conn.close()
+    if latest:
+        expected_sig = _checkpoint_signature(
+            latest["tenant_id"], int(latest["seq_head"]), latest["head_hash"], latest["merkle_root"],
+            int(latest["total_records"]), bool(latest["intact"]), latest["created_at"],
+        )
+        res["latest_checkpoint"] = {
+            "id": latest["id"],
+            "seq_head": latest["seq_head"],
+            "head_hash": latest["head_hash"],
+            "created_at": latest["created_at"],
+            "created_by": latest["created_by"],
+            "key_id": latest["key_id"],
+            "signature_valid": hmac.compare_digest(expected_sig, latest["signature"]),
+        }
+    else:
+        res["latest_checkpoint"] = None
     return res
+
+
+@app.post("/api/audit/checkpoint")
+def create_audit_checkpoint(current_user: CurrentUser = Depends(get_current_user)):
+    """Sign the current chain head (HMAC) and store tamper-evident checkpoint.
+
+    Export checkpoints to immutable external storage (e.g. S3 Object Lock)
+    for independence from this database — see ENTERPRISE_V2_CHANGES.md.
+    The hash chain makes tampering *detectable*; checkpoints anchored
+    outside the DB make undetected rewrite of history much harder. Neither
+    is, by itself, a guarantee of immutability.
+    """
+    require_permission(current_user, "audit_read")
+    _key, key_id = _audit_signing_key()
+    conn = get_conn()
+    res = verify_audit_chain(conn)
+    created_at = iso_now()
+    seq_head = res["total_records"]
+    signature = _checkpoint_signature(TENANT_ID, seq_head, res["head_hash"], res["merkle_root"], res["total_records"], bool(res["intact"]), created_at)
+    cur = conn.execute(
+        "INSERT INTO audit_checkpoints (tenant_id, seq_head, head_hash, merkle_root, total_records, intact, signature, key_id, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (TENANT_ID, seq_head, res["head_hash"], res["merkle_root"], res["total_records"], 1 if res["intact"] else 0, signature, key_id, created_at, current_user.audit_actor()),
+    )
+    if dialect() == "postgres":
+        checkpoint_id = conn.execute("SELECT id FROM audit_checkpoints ORDER BY id DESC LIMIT 1").fetchone()["id"]
+    else:
+        checkpoint_id = cur.lastrowid
+    conn.commit()
+    conn.close()
+    return {
+        "id": checkpoint_id, "seq_head": seq_head, "head_hash": res["head_hash"],
+        "merkle_root": res["merkle_root"], "total_records": res["total_records"],
+        "intact": res["intact"], "signature": signature, "key_id": key_id,
+        "created_at": created_at, "created_by": current_user.audit_actor(),
+    }
+
+
+@app.get("/api/audit/checkpoints")
+def list_audit_checkpoints(current_user: CurrentUser = Depends(get_current_user)):
+    require_permission(current_user, "audit_read")
+    conn = get_conn()
+    rows = conn.execute("SELECT * FROM audit_checkpoints ORDER BY id DESC LIMIT 50").fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
 
 
 # -------------------- System Health & Edge WAN Simulation --------------------
 @app.get("/api/health/system")
-def system_health():
+def system_health(current_user: CurrentUser = Depends(get_current_user)):
+    require_permission(current_user, "tier0_read")
     conn = get_conn()
     sites = [dict(r) for r in conn.execute("SELECT id, code, name, edge_status, wan_offline, wal_buffered_events, wal_capacity_pct, datapoints FROM sites").fetchall()]
     for s in sites:
@@ -809,7 +943,11 @@ def system_health():
     return {
         "status": "HEALTHY",
         "uptime_sec": int(time.time() - START_TIME),
-        "runtime": "Python 3.13 · FastAPI · SQLite (Demo) · WS Active",
+        "runtime": f"Python · FastAPI · {'PostgreSQL' if dialect() == 'postgres' else 'SQLite (dev/demo)'} · WS Active",
+        "env": get_settings().env,
+        "demo_mode": get_settings().demo_mode,
+        "database_dialect": dialect(),
+        "source": "SIMULATED",
         "ws_clients": len(hub.clients),
         "services": [
             {"name": "Core Control Plane (FastAPI Modular Monolith)", "status": "UP", "cpu_pct": 18, "mem_pct": 41, "p95_ms": 24, "replicas": "3/3"},
@@ -834,7 +972,8 @@ def system_health():
 
 
 @app.post("/api/sites/{site_id}/wan")
-async def toggle_site_wan(site_id: str, body: WanToggleRequest):
+async def toggle_site_wan(site_id: str, body: WanToggleRequest, current_user: CurrentUser = Depends(get_current_user)):
+    require_permission(current_user, "tier2_soft_action")
     conn = get_conn()
     row = conn.execute("SELECT * FROM sites WHERE id=?", (site_id,)).fetchone()
     if not row:
@@ -855,7 +994,7 @@ async def toggle_site_wan(site_id: str, body: WanToggleRequest):
         )
         act = "EDGE_WAL_REPLAY_COMPLETE"
     audit_entry = append_audit(
-        conn, body.actor, "Platform SRE", act, site_id,
+        conn, current_user.audit_actor(), current_user.role_name, act, site_id,
         {"wan_offline": body.offline, "replayed_zero_loss_events": replayed}, tier=1,
     )
     conn.commit()
@@ -866,7 +1005,8 @@ async def toggle_site_wan(site_id: str, body: WanToggleRequest):
 
 # -------------------- Real Downloadable Compliance & Analytics Exports --------------------
 @app.get("/api/reports/export/kritis-xml")
-def export_kritis_xml(inc_id: str = Query("INC-2026-0891")):
+def export_kritis_xml(inc_id: str = Query("INC-2026-0891"), current_user: CurrentUser = Depends(get_current_user)):
+    require_permission(current_user, "tier0_read")
     conn = get_conn()
     row = conn.execute("SELECT * FROM incidents WHERE id=?", (inc_id,)).fetchone()
     audit_check = verify_audit_chain(conn)
@@ -902,7 +1042,8 @@ def export_kritis_xml(inc_id: str = Query("INC-2026-0891")):
 
 
 @app.get("/api/reports/export/incidents-csv")
-def export_incidents_csv():
+def export_incidents_csv(current_user: CurrentUser = Depends(get_current_user)):
+    require_permission(current_user, "tier0_read")
     conn = get_conn()
     rows = [_parse_incident(r) for r in conn.execute("SELECT * FROM incidents ORDER BY created_at DESC").fetchall()]
     conn.close()
@@ -919,13 +1060,14 @@ def export_incidents_csv():
 
 
 @app.get("/api/reports/export/audit-proof-json")
-def export_audit_proof():
+def export_audit_proof(current_user: CurrentUser = Depends(get_current_user)):
+    require_permission(current_user, "audit_read")
     conn = get_conn()
     verify = verify_audit_chain(conn)
-    entries = list_audit(limit=200)
+    entries = list_audit(limit=200, current_user=current_user)
     conn.close()
     bundle = {
-        "document": "CST Immutable WORM Audit Verification Bundle (Demo Prototype)",
+        "document": "CST WORM Audit Verification Bundle (SHA-256 hash-chain; tamper-evident, anchored by signed checkpoints)",
         "verification": verify,
         "records": entries,
     }
@@ -937,26 +1079,67 @@ def export_audit_proof():
 
 
 @app.post("/api/demo/reset")
-async def reset_demo_database():
+async def reset_demo_database(current_user: CurrentUser = Depends(get_current_user)):
+    """DEMO ONLY: reseeds demo data. Disabled (404) unless CST_DEMO_MODE=true
+    and restricted to CISO/Admin. Never available in production."""
+    if not get_settings().demo_mode:
+        raise HTTPException(404, "Not found")
+    require_permission(current_user, "user_admin")
     init_db(force_reseed=True)
-    await hub.broadcast({"type": "demo_reset", "ts": iso_now()})
+    await hub.broadcast({"type": "demo_reset", "ts": iso_now(), "source": "SIMULATED"})
     return {"status": "RESET_OK", "ts": iso_now()}
 
 
 # -------------------- WebSocket Live Stream --------------------
 @app.websocket("/ws/telemetry")
 async def websocket_telemetry(ws: WebSocket):
+    """Authenticated telemetry stream (V2).
+
+    Auth: session cookie (same-origin browser) or a 60-second single-use
+    ticket from POST /api/auth/ws-ticket (cross-origin/API clients).
+    Origin: if an Origin header is present it must be allowlisted.
+    Heartbeat: client pings/pongs are tracked; idle connections are
+    closed after ~45s and the server sends periodic pings.
+    All telemetry payloads are labelled source=SIMULATED (no live feed
+    is connected in this deployment).
+    """
+    settings = get_settings()
+    origin = ws.headers.get("origin", "")
+    if origin and "*" not in settings.allowed_origins and origin not in settings.allowed_origins:
+        await ws.close(code=4403)
+        return
+    session_token = ""
+    for part in ws.headers.get("cookie", "").split(";"):
+        part = part.strip()
+        if part.startswith("cst_session="):
+            session_token = part.split("=", 1)[1]
+    ticket = ws.query_params.get("ticket", "")
+    user = resolve_ws_user(session_token=session_token, ticket=ticket)
+    if user is None:
+        await ws.close(code=4401)
+        return
     await hub.connect(ws)
+    last_seen = time.time()
     try:
-        await ws.send_text(json.dumps({"type": "hello", "ts": iso_now(), "msg": "Connected to CST Simulated Kafka Stream"}))
+        await ws.send_text(json.dumps({"type": "hello", "ts": iso_now(), "source": "SIMULATED", "msg": "Connected to CST Simulated Kafka Stream", "user": user.username}))
         while True:
-            # Keep alive / respond to ping
-            txt = await ws.receive_text()
+            try:
+                txt = await asyncio.wait_for(ws.receive_text(), timeout=20)
+            except asyncio.TimeoutError:
+                if time.time() - last_seen > 45:
+                    await ws.close(code=4408)
+                    break
+                await ws.send_text(json.dumps({"type": "ping", "ts": iso_now()}))
+                continue
+            last_seen = time.time()
             if txt == "ping":
                 await ws.send_text(json.dumps({"type": "pong", "ts": iso_now()}))
+            # "pong" and any other frame simply refresh liveness.
     except WebSocketDisconnect:
-        hub.disconnect(ws)
+        pass
     except Exception:
+        pass
+    finally:
         hub.disconnect(ws)
 
 

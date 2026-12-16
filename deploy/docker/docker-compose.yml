@@ -1,0 +1,51 @@
+# CST Platform Enterprise V2.0 — local development stack (PostgreSQL + backend)
+#
+# Purpose: exercise the production PostgreSQL path locally (the sandbox used
+# to build V2.0 had only the PostgreSQL client, so this compose file is the
+# documented way to run the live-PG smoke test — see ENTERPRISE_V2_CHANGES.md).
+#
+#   cd deploy/docker && docker compose up --build
+#   -> app on http://localhost:8000 (demo mode + seeded demo users)
+#
+# Demo login (demo mode only): see README "Enterprise V2.0" section.
+# For production EC2 deployment use deploy/aws-ec2/ (systemd), not compose.
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: cst_platform
+      POSTGRES_USER: cst_app
+      POSTGRES_PASSWORD: ${CST_DB_PASSWORD:-change_me_local_dev_password}
+    volumes:
+      - cst_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cst_app -d cst_platform"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    ports:
+      - "127.0.0.1:5432:5432"
+
+  backend:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.backend
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      CST_ENV: development
+      CST_DEMO_MODE: "true"
+      CST_SEED_PASSWORD: ${CST_SEED_PASSWORD:-ChangeMe-Demo-2026!}
+      CST_DATABASE_URL: postgresql://cst_app:${CST_DB_PASSWORD:-change_me_local_dev_password}@postgres:5432/cst_platform
+      CST_ALLOWED_ORIGINS: http://localhost:8000,http://127.0.0.1:8000,http://localhost:5173
+      CST_WEBAUTHN_RP_ID: localhost
+      CST_WEBAUTHN_ORIGINS: http://localhost:8000,http://localhost:5173
+      CST_AUDIT_HMAC_KEY: ${CST_AUDIT_HMAC_KEY:-local-dev-audit-key-change-me-32chars}
+      CST_TOTP_ENCRYPTION_KEY: ${CST_TOTP_ENCRYPTION_KEY:-}
+    ports:
+      - "8000:8000"
+    command: uvicorn main:app --host 0.0.0.0 --port 8000
+
+volumes:
+  cst_pgdata:

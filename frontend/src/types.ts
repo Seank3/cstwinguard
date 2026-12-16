@@ -276,4 +276,46 @@ export interface ActivePersona {
   name: string
   role: string
   short: string
+  // V2: populated from the authenticated session user in live mode;
+  // absent/undefined in static demo mode.
+  user_id?: string
+  username?: string
+  display_name?: string
+  role_id?: string
+  permissions?: string[]
+}
+
+export interface AuthUser {
+  id: string
+  username: string
+  display_name: string
+  email?: string | null
+  role_id: string
+  role_name: string
+  tenant_id: string
+  permissions: string[]
+  totp_enabled?: boolean
+  webauthn_credentials?: number
+  is_active?: boolean
+  created_at?: string | null
+  last_login_at?: string | null
+}
+
+export interface CommandApproval {
+  id: string
+  asset_id: string
+  incident_id?: string | null
+  command_text: string
+  justification: string
+  status: 'PENDING' | 'APPROVED' | 'EXECUTED' | string
+  initiator_id: string
+  approver_id?: string | null
+  stepup_user_id?: string | null
+  stepup_method?: string | null
+  stepup_at?: string | null
+  expires_at: string
+  decided_at?: string | null
+  executed_at?: string | null
+  initiator?: { username: string; display_name: string } | null
+  approver?: { username: string; display_name: string } | null
 }

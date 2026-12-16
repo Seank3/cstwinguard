@@ -1,10 +1,33 @@
+"""Database layer for CST Platform Enterprise V2.0.
+
+Dialect-adaptive persistence preserving the v1.0 module boundary
+(``get_conn`` / ``append_audit`` / ``verify_audit_chain`` / ``init_db``):
+
+* **SQLite** — local development/demo (unchanged file semantics).
+* **PostgreSQL** — production, selected by ``CST_DATABASE_URL``
+  (``postgresql://...``, see config.py; required when CST_ENV=production).
+
+Schema is created by versioned SQL migrations under ``backend/migrations/``
+(sqlite/, postgres/, common/) tracked in ``schema_versions`` — the v1.0
+``CREATE TABLE IF NOT EXISTS`` + seed-if-empty behaviour is retained only
+for *data* seeding, on top of migrated schema.
+
+The existing ``?`` placeholder SQL in main.py/database.py/copilot.py is
+translated to ``%s`` for PostgreSQL by the adapter below, and rows are
+normalised to plain dicts so handler code is dialect-agnostic. The audit
+hash format is byte-compatible with v1.0 (see compute_audit_hash).
+"""
 import hashlib
 import json
+import logging
 import os
 import sqlite3
 import uuid
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+log = logging.getLogger("cst.database")
 
 DB_PATH = os.environ.get(
     "CST_DB_PATH",
@@ -12,6 +35,18 @@ DB_PATH = os.environ.get(
 )
 
 TENANT_ID = "tnt_cst_global_01"
+
+
+def _database_url() -> str:
+    return os.environ.get("CST_DATABASE_URL", "").strip()
+
+
+def is_postgres() -> bool:
+    return _database_url().startswith(("postgres://", "postgresql://"))
+
+
+def dialect() -> str:
+    return "postgres" if is_postgres() else "sqlite"
 
 
 def utc_now() -> datetime:
@@ -22,12 +57,131 @@ def iso_now(offset_minutes: int = 0) -> str:
     return (utc_now() + timedelta(minutes=offset_minutes)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
 
-def get_conn() -> sqlite3.Connection:
+class Row(dict):
+    """Dict row that also supports integer indexing (like sqlite3.Row)."""
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return list(self.values())[key]
+        return super().__getitem__(key)
+
+
+def _to_row(value):
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        return Row(value)
+    try:
+        return Row(dict(value))
+    except Exception:
+        return Row({i: v for i, v in enumerate(value)})
+
+
+class _Cursor:
+    def __init__(self, raw):
+        self._raw = raw
+
+    def fetchone(self):
+        return _to_row(self._raw.fetchone())
+
+    def fetchall(self):
+        return [_to_row(r) for r in self._raw.fetchall()]
+
+    @property
+    def lastrowid(self):
+        return getattr(self._raw, "lastrowid", None)
+
+    @property
+    def rowcount(self):
+        return self._raw.rowcount
+
+
+class Connection:
+    """Thin dialect adapter over sqlite3 / psycopg connections."""
+
+    def __init__(self, raw, dialect_name):
+        self._raw = raw
+        self._dialect = dialect_name
+
+    def _translate(self, sql: str) -> str:
+        return sql.replace("?", "%s") if self._dialect == "postgres" else sql
+
+    def execute(self, sql: str, params=()):
+        cur = self._raw.cursor()
+        cur.execute(self._translate(sql), tuple(params or ()))
+        return _Cursor(cur)
+
+    def executemany(self, sql: str, seq_params):
+        cur = self._raw.cursor()
+        cur.executemany(self._translate(sql), [tuple(x) for x in seq_params])
+        return _Cursor(cur)
+
+    def executescript(self, sql: str) -> None:
+        if self._dialect == "postgres":
+            cur = self._raw.cursor()
+            cur.execute(sql)
+        else:
+            self._raw.executescript(sql)
+
+    def commit(self) -> None:
+        self._raw.commit()
+
+    def rollback(self) -> None:
+        self._raw.rollback()
+
+    def close(self) -> None:
+        self._raw.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if exc_type is None:
+            self._raw.commit()
+        else:
+            self._raw.rollback()
+
+
+def get_conn() -> Connection:
+    if is_postgres():
+        import psycopg
+        from psycopg.rows import dict_row
+
+        raw = psycopg.connect(_database_url(), row_factory=dict_row)
+        return Connection(raw, "postgres")
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA foreign_keys=ON;")
-    return conn
+    return Connection(conn, "sqlite")
+
+
+def apply_migrations(conn) -> List[str]:
+    """Apply unapplied versioned migrations in filename order. Returns applied versions."""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS schema_versions (version TEXT PRIMARY KEY, applied_at TEXT NOT NULL)"
+    )
+    applied = {r["version"] for r in conn.execute("SELECT version FROM schema_versions").fetchall()}
+    base = Path(__file__).resolve().parent / "migrations"
+    files = []
+    for sub in (dialect(), "common"):
+        folder = base / sub
+        if folder.is_dir():
+            files.extend(folder.glob("*.sql"))
+    applied_now = []
+    for path in sorted(files, key=lambda f: f.name):
+        version = path.stem
+        if version in applied:
+            continue
+        conn.executescript(path.read_text(encoding="utf-8"))
+        conn.execute(
+            "INSERT INTO schema_versions (version, applied_at) VALUES (?, ?)",
+            (version, iso_now()),
+        )
+        conn.commit()
+        applied_now.append(version)
+        log.info("applied migration %s", version)
+    return applied_now
 
 
 def compute_audit_hash(
@@ -54,6 +208,7 @@ def append_audit(
     tier: int = 0,
     approver_id: Optional[str] = None,
     occurred_at: Optional[str] = None,
+    tenant_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     ts = occurred_at or iso_now()
     row = conn.execute(
@@ -62,20 +217,33 @@ def append_audit(
     prev_hash = row["row_hash"] if row else "0" * 64
     app_id = approver_id or ""
     payload_str = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    tenant = tenant_id or TENANT_ID
     row_hash = compute_audit_hash(
-        prev_hash, TENANT_ID, ts, actor_id, app_id, action, target_ref, payload_str
+        prev_hash, tenant, ts, actor_id, app_id, action, target_ref, payload_str
     )
-    cur = conn.execute(
-        """
-        INSERT INTO audit_log_worm
-          (tenant_id, occurred_at, actor_id, actor_role, approver_id, action, tier, target_ref, payload_json, prev_hash, row_hash)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (TENANT_ID, ts, actor_id, actor_role, app_id, action, tier, target_ref, payload_str, prev_hash, row_hash),
-    )
+    if dialect() == "postgres":
+        fetched = conn.execute(
+            """
+            INSERT INTO audit_log_worm
+              (tenant_id, occurred_at, actor_id, actor_role, approver_id, action, tier, target_ref, payload_json, prev_hash, row_hash)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING seq_id
+            """,
+            (tenant, ts, actor_id, actor_role, app_id, action, tier, target_ref, payload_str, prev_hash, row_hash),
+        ).fetchone()
+        seq_id = fetched["seq_id"] if fetched else None
+    else:
+        cur = conn.execute(
+            """
+            INSERT INTO audit_log_worm
+              (tenant_id, occurred_at, actor_id, actor_role, approver_id, action, tier, target_ref, payload_json, prev_hash, row_hash)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (tenant, ts, actor_id, actor_role, app_id, action, tier, target_ref, payload_str, prev_hash, row_hash),
+        )
+        seq_id = cur.lastrowid
     return {
-        "seq_id": cur.lastrowid,
-        "tenant_id": TENANT_ID,
+        "seq_id": seq_id,
+        "tenant_id": tenant,
         "occurred_at": ts,
         "actor_id": actor_id,
         "actor_role": actor_role,
@@ -137,188 +305,76 @@ def verify_audit_chain(conn: sqlite3.Connection, simulate_tamper_seq: Optional[i
     }
 
 
+
+def seed_users(conn) -> int:
+    """Idempotently create bootstrap/demo users (V2 auth). See module docs in ENTERPRISE_V2_CHANGES.md."""
+    from config import get_settings
+    from security import hash_password
+
+    settings = get_settings()
+    existing = conn.execute("SELECT COUNT(*) AS c FROM users").fetchone()["c"]
+    if existing and int(existing) > 0:
+        return 0
+    now = iso_now()
+    to_create = []
+    if settings.bootstrap_admin_username and settings.bootstrap_admin_password:
+        to_create.append((
+            settings.bootstrap_admin_username,
+            None,
+            settings.bootstrap_admin_display_name or settings.bootstrap_admin_username,
+            settings.bootstrap_admin_password,
+            "role-ciso",
+        ))
+    if settings.demo_mode:
+        seed_pw = settings.seed_password or "ChangeMe-Demo-2026!"
+        log.warning("SEEDING DEMO USERS with demo-mode passwords (CST_SEED_PASSWORD) - demo mode only, never production")
+        to_create.extend([
+            ("k.weber", "k.weber@cst.demo", "K. Weber", seed_pw, "role-op"),
+            ("s.hartmann", "s.hartmann@cst.demo", "S. Hartmann", seed_pw, "role-sup"),
+            ("e.vogel", "e.vogel@cst.demo", "Dr. E. Vogel", seed_pw, "role-ciso"),
+            ("m.lindner", "m.lindner@cst.demo", "M. Lindner", seed_pw, "role-fac"),
+            ("exec.viewer", "exec.viewer@cst.demo", "Executive Viewer", seed_pw, "role-exec"),
+        ])
+    elif not to_create:
+        log.error("No users exist and neither CST_BOOTSTRAP_ADMIN_* nor CST_DEMO_MODE seed users are configured; set CST_BOOTSTRAP_ADMIN_USERNAME/PASSWORD before first start")
+        return 0
+    created = 0
+    seen = set()
+    for username, email, display_name, password, role_id in to_create:
+        if username in seen:
+            continue
+        seen.add(username)
+        conn.execute(
+            "INSERT INTO users (id, username, email, display_name, password_hash, role_id, tenant_id, is_active, failed_login_count, locked_until, totp_secret_enc, totp_enabled, created_at, last_login_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, NULL, NULL, 0, ?, NULL)",
+            (str(uuid.uuid4()), username, email, display_name, hash_password(password), role_id, TENANT_ID, now),
+        )
+        created += 1
+    if created:
+        log.info("seeded %d user(s)", created)
+    return created
+
+
 def init_db(force_reseed: bool = False) -> None:
-    if force_reseed and os.path.exists(DB_PATH):
+    if not is_postgres() and force_reseed and os.path.exists(DB_PATH):
         os.remove(DB_PATH)
 
     conn = get_conn()
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS sites (
-          id TEXT PRIMARY KEY,
-          code TEXT NOT NULL,
-          name TEXT NOT NULL,
-          city TEXT NOT NULL,
-          country TEXT NOT NULL,
-          region TEXT NOT NULL,
-          vertical TEXT NOT NULL,
-          lat REAL NOT NULL,
-          lon REAL NOT NULL,
-          map_x REAL NOT NULL,
-          map_y REAL NOT NULL,
-          datapoints INTEGER NOT NULL,
-          cameras INTEGER NOT NULL,
-          health_pct REAL NOT NULL,
-          risk_score INTEGER NOT NULL,
-          energy_delta_pct REAL NOT NULL,
-          energy_kw REAL NOT NULL,
-          edge_status TEXT NOT NULL,
-          wan_offline INTEGER NOT NULL DEFAULT 0,
-          wal_buffered_events INTEGER NOT NULL DEFAULT 0,
-          wal_capacity_pct REAL NOT NULL DEFAULT 0.0,
-          compliance_badge TEXT NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS assets (
-          id TEXT PRIMARY KEY,
-          site_id TEXT NOT NULL,
-          tag TEXT NOT NULL,
-          name TEXT NOT NULL,
-          domain TEXT NOT NULL,
-          brick_class TEXT NOT NULL,
-          brick_confidence REAL NOT NULL,
-          manufacturer TEXT NOT NULL,
-          model TEXT NOT NULL,
-          protocol TEXT NOT NULL,
-          floor INTEGER NOT NULL,
-          zone TEXT NOT NULL,
-          pos_x REAL NOT NULL,
-          pos_y REAL NOT NULL,
-          pos_z REAL NOT NULL,
-          status TEXT NOT NULL,
-          health_score INTEGER NOT NULL,
-          firmware TEXT NOT NULL,
-          cve_flag TEXT,
-          ndaa_compliant INTEGER NOT NULL DEFAULT 1,
-          is_life_safety INTEGER NOT NULL DEFAULT 0,
-          metric_label TEXT NOT NULL,
-          metric_value REAL NOT NULL,
-          metric_unit TEXT NOT NULL,
-          locked_state TEXT,
-          depends_on_json TEXT NOT NULL,
-          last_seen TEXT NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS incidents (
-          id TEXT PRIMARY KEY,
-          site_id TEXT NOT NULL,
-          title TEXT NOT NULL,
-          domain TEXT NOT NULL,
-          severity TEXT NOT NULL,
-          risk_score INTEGER NOT NULL,
-          state TEXT NOT NULL,
-          fused_event_count INTEGER NOT NULL,
-          noise_reduction_pct REAL NOT NULL,
-          zone TEXT NOT NULL,
-          asset_id TEXT NOT NULL,
-          sop_id TEXT NOT NULL,
-          ai_confidence REAL NOT NULL,
-          ai_summary TEXT NOT NULL,
-          assignee TEXT NOT NULL,
-          created_at TEXT NOT NULL,
-          sla_ack_deadline TEXT NOT NULL,
-          kritis_report_deadline TEXT,
-          kritis_applicable INTEGER NOT NULL DEFAULT 0,
-          raw_events_json TEXT NOT NULL,
-          sop_steps_json TEXT NOT NULL,
-          evidence_json TEXT NOT NULL,
-          timeline_json TEXT NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS predictive_alerts (
-          id TEXT PRIMARY KEY,
-          site_id TEXT NOT NULL,
-          asset_id TEXT NOT NULL,
-          asset_name TEXT NOT NULL,
-          brick_class TEXT NOT NULL,
-          fault_rule TEXT NOT NULL,
-          severity TEXT NOT NULL,
-          prob_30d REAL NOT NULL,
-          prob_60d REAL NOT NULL,
-          prob_90d REAL NOT NULL,
-          rul_p10_days INTEGER NOT NULL,
-          rul_p50_days INTEGER NOT NULL,
-          rul_p90_days INTEGER NOT NULL,
-          avoided_cost_eur INTEGER NOT NULL,
-          co2_saving_kg_mo INTEGER NOT NULL,
-          shap_drivers_json TEXT NOT NULL,
-          weibull_curve_json TEXT NOT NULL,
-          cmms_status TEXT NOT NULL,
-          cmms_ticket_id TEXT,
-          detected_at TEXT NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS workflows (
-          id TEXT PRIMARY KEY,
-          name TEXT NOT NULL,
-          version TEXT NOT NULL,
-          description TEXT NOT NULL,
-          trigger_summary TEXT NOT NULL,
-          max_tier INTEGER NOT NULL,
-          enabled INTEGER NOT NULL,
-          en54_safe_verified INTEGER NOT NULL DEFAULT 1,
-          runs_30d INTEGER NOT NULL,
-          last_run_at TEXT NOT NULL,
-          nodes_json TEXT NOT NULL,
-          edges_json TEXT NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS connectors (
-          id TEXT PRIMARY KEY,
-          name TEXT NOT NULL,
-          publisher TEXT NOT NULL,
-          version TEXT NOT NULL,
-          category TEXT NOT NULL,
-          status TEXT NOT NULL,
-          installed INTEGER NOT NULL DEFAULT 0,
-          is_conceptual INTEGER NOT NULL DEFAULT 0,
-          read_only INTEGER NOT NULL DEFAULT 1,
-          scorecard TEXT NOT NULL,
-          cve_status TEXT NOT NULL,
-          egress_ports TEXT NOT NULL,
-          license_note TEXT NOT NULL,
-          description TEXT NOT NULL,
-          sbom_json TEXT NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS rbac_roles (
-          role_id TEXT PRIMARY KEY,
-          role_name TEXT NOT NULL,
-          users_count INTEGER NOT NULL,
-          sso_group TEXT NOT NULL,
-          fido2_required INTEGER NOT NULL,
-          tier0_read INTEGER NOT NULL,
-          tier1_sop INTEGER NOT NULL,
-          tier2_soft_action INTEGER NOT NULL,
-          tier3_physical_4eyes INTEGER NOT NULL,
-          en54_write INTEGER NOT NULL DEFAULT 0,
-          scope_sites TEXT NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS audit_log_worm (
-          seq_id INTEGER PRIMARY KEY AUTOINCREMENT,
-          tenant_id TEXT NOT NULL,
-          occurred_at TEXT NOT NULL,
-          actor_id TEXT NOT NULL,
-          actor_role TEXT NOT NULL,
-          approver_id TEXT,
-          action TEXT NOT NULL,
-          tier INTEGER NOT NULL DEFAULT 0,
-          target_ref TEXT NOT NULL,
-          payload_json TEXT NOT NULL,
-          prev_hash TEXT NOT NULL,
-          row_hash TEXT NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS system_state (
-          key TEXT PRIMARY KEY,
-          value TEXT NOT NULL
-        );
-        """
-    )
+    apply_migrations(conn)
+    if force_reseed and is_postgres():
+        conn.executescript(
+            "TRUNCATE command_approvals, ws_tickets, webauthn_challenges, "
+            "webauthn_credentials, password_resets, auth_challenges, sessions, "
+            "login_attempts, audit_checkpoints, users, predictive_alerts, "
+            "incidents, assets, sites, workflows, connectors, rbac_roles, "
+            "audit_log_worm, system_state RESTART IDENTITY CASCADE"
+        )
+        conn.commit()
 
     existing = conn.execute("SELECT COUNT(*) AS c FROM sites").fetchone()["c"]
     if existing > 0:
+        seeded = seed_users(conn)
+        if seeded:
+            conn.commit()
         conn.close()
         return
 
@@ -761,5 +817,6 @@ def init_db(force_reseed: bool = False) -> None:
     conn.execute("INSERT INTO system_state VALUES ('timescale_compression_ratio', '10.4')")
     conn.execute("INSERT INTO system_state VALUES ('copilot_mode', 'SOVEREIGN_VLLM_READ_ONLY')")
 
+    seed_users(conn)
     conn.commit()
     conn.close()

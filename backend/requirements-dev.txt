@@ -1,0 +1,4 @@
+# CST Platform Enterprise V2.0 — development/test dependencies (not for production installs)
+-r requirements.txt
+pytest>=8.0
+httpx>=0.27
